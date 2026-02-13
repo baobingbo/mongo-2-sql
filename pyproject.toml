@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mongo-2-sql"
+version = "0.1.4"
+description = "A library to convert MongoDB aggregation pipelines to SQL parser"
+readme = "README.md"
+license = {text = "MIT License"}
+authors = [
+    {name = "Bao Bingbo", email = "baob2@outlook.com"}
+]
+requires-python = ">=3.10"
+dependencies = [
+    "typing-extensions>=4.0.0; python_version < '3.10'",
+    "sqlparse>=0.5.5"
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+# 配置 setuptools 特定的行为
+[tool.setuptools]
+package-dir = {"" = "src"} 
+
+# 命令行工具配置
+[project.scripts]
+mongo2sql = "mongo_2_sql.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"] 
