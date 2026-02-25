@@ -4,10 +4,13 @@
 """
 
 import os
+import sys
 import subprocess
 import shutil
 from pathlib import Path
 import glob
+import threading
+
 
 def test_build_process():
     """测试构建过程"""
@@ -120,6 +123,62 @@ def build_package():
         print(f"❌ 构建过程中出现错误: {e}")
 
 
+def upload_to_pypi() -> None:
+    """将当前 dist 中的包上传到 PyPI。"""
+    print("\n🚀 开始上传到 PyPI...")
+    try:
+        # 使用 twine 上传到 PyPI（需要提前安装并配置 .pypirc）
+        result = subprocess.run(
+            [sys.executable, "-m", "twine", "upload", "dist/*"],
+            capture_output=True,
+            text=True,
+            cwd=os.getcwd(),
+        )
+        if result.returncode == 0:
+            print("✅ 上传成功！")
+            print(result.stdout)
+        else:
+            print("❌ 上传失败！")
+            print(result.stderr)
+    except FileNotFoundError:
+        print("❌ 未找到 twine，请先安装: pip install twine")
+    except Exception as e:
+        print(f"❌ 上传过程中出现错误: {e}")
+
+
+def prompt_upload_to_pypi(timeout: int = 30) -> None:
+    """在命令行中交互式询问是否上传到 PyPI。
+
+    - 输入 y 或 Y: 执行上传
+    - 输入其他任意键: 直接退出
+    - 30 秒内无输入: 超时退出
+    """
+    print("\n是否将当前构建上传到 PyPI? [y/N] (30 秒后自动取消)")
+
+    user_input = {"value": None}
+
+    def _read_input():
+        try:
+            user_input["value"] = input().strip()
+        except EOFError:
+            user_input["value"] = None
+
+    t = threading.Thread(target=_read_input, daemon=True)
+    t.start()
+    t.join(timeout)
+
+    if t.is_alive():
+        print("\n⏰ 30 秒内未输入，取消上传。")
+        return
+
+    choice = user_input["value"] or ""
+    if choice.lower() == "y":
+        upload_to_pypi()
+    else:
+        print("未选择上传，脚本结束。")
+
+
 if __name__ == "__main__":
     test_build_process()
     build_package()
+    prompt_upload_to_pypi()

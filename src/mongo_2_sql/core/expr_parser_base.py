@@ -50,6 +50,11 @@ class BaseExpressionParser:
         '$concat', '$substr', '$toLower', '$toUpper', '$trim'
     }
     
+    # 日期操作符
+    DATE_OPERATORS: Set[str] = {
+        '$year', '$month', '$dayOfMonth', '$hour', '$minute', '$second', '$dateToString'
+    }
+    
     # 条件操作符
     CONDITIONAL_OPERATORS: Set[str] = {
         '$cond', '$ifNull', '$switch'

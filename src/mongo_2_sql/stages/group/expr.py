@@ -18,13 +18,6 @@ class GroupExpressionParser(BaseExpressionParser):
     将 MongoDB $group 表达式解析为 SQL GROUP BY 和聚合函数。
     """
     
-    # 累加器操作符
-    ACCUMULATORS = {
-        '$sum', '$avg', '$min', '$max', '$count',
-        '$first', '$last', '$push', '$addToSet',
-        '$stdDevPop', '$stdDevSamp'
-    }
-    
     @classmethod
     def parse(cls, group_spec: Dict[str, Any], context: RenderContext) -> Tuple[List[str], List[str], List[str]]:
         """

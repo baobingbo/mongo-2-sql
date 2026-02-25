@@ -25,27 +25,6 @@ class ProjectExpressionParser(BaseExpressionParser):
     将 MongoDB 投影表达式解析为 SQL SELECT 列。
     """
     
-    # 算术操作符
-    ARITHMETIC_OPERATORS = {'$add', '$subtract', '$multiply', '$divide', '$mod'}
-    
-    # 字符串操作符
-    STRING_OPERATORS = {'$concat', '$substr', '$toLower', '$toUpper', '$trim'}
-    
-    # 日期操作符
-    DATE_OPERATORS = {'$year', '$month', '$dayOfMonth', '$hour', '$minute', '$second', '$dateToString'}
-    
-    # 条件操作符
-    CONDITIONAL_OPERATORS = {'$cond', '$ifNull', '$switch'}
-    
-    # 比较操作符
-    COMPARISON_OPERATORS = {'$eq', '$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin'}
-    
-    # 数组操作符
-    ARRAY_OPERATORS = {'$size', '$slice', '$arrayElemAt'}
-    
-    # 字面量操作符
-    LITERAL_OPERATOR = '$literal'
-    
     @classmethod
     def parse(cls, projection: Dict[str, Any], context: RenderContext, is_post_aggregation: bool = False) -> List[str]:
         """
@@ -104,6 +83,11 @@ class ProjectExpressionParser(BaseExpressionParser):
                     column = cls._parse_field_rename(field, value, context, is_post_aggregation)
                     if column:
                         columns.append(column)
+                else:
+                    # 字面量值（用于 $addFields）：{"field": "literal_value"}
+                    column = cls._parse_literal_value(field, value, context, is_post_aggregation)
+                    if column:
+                        columns.append(column)
             else:
                 # 排除模式：value = 0 表示排除字段
                 # 表达式投影在两种模式下都应该工作
@@ -117,6 +101,11 @@ class ProjectExpressionParser(BaseExpressionParser):
                 elif isinstance(value, str) and value.startswith('$'):
                     # 字段重命名：{"new_name": "$old_name"}
                     column = cls._parse_field_rename(field, value, context, is_post_aggregation)
+                    if column:
+                        columns.append(column)
+                else:
+                    # 字面量值（用于 $addFields）：{"field": "literal_value"}
+                    column = cls._parse_literal_value(field, value, context, is_post_aggregation)
                     if column:
                         columns.append(column)
         
@@ -240,6 +229,46 @@ class ProjectExpressionParser(BaseExpressionParser):
             # 正常情况，添加表前缀
             table_alias = context.from_alias or 't'
             return f"{table_alias}.{field_name} AS {alias}"
+    
+    @classmethod
+    def _parse_literal_value(cls, alias: str, value: Any, context: RenderContext, is_post_aggregation: bool = False) -> Optional[str]:
+        """
+        解析字面量值投影（主要用于 $addFields）。
+        
+        Args:
+            alias: 输出字段别名
+            value: 字面量值
+            context: 渲染上下文
+            is_post_aggregation: 是否在聚合之后进行投影
+            
+        Returns:
+            SQL 列表达式，或 None
+        """
+        if value is None:
+            sql_literal = 'NULL'
+        elif isinstance(value, bool):
+            sql_literal = 'TRUE' if value else 'FALSE'
+        elif isinstance(value, (int, float)):
+            sql_literal = str(value)
+        elif isinstance(value, str):
+            escaped = value.replace("'", "''")
+            sql_literal = f"'{escaped}'"
+        elif isinstance(value, list):
+            import json
+            # 将数组转换为 JSON 字符串
+            json_str = json.dumps(value)
+            escaped = json_str.replace("'", "''")
+            sql_literal = f"'{escaped}'"
+        elif isinstance(value, dict):
+            import json
+            # 将字典转换为 JSON 字符串
+            json_str = json.dumps(value)
+            escaped = json_str.replace("'", "''")
+            sql_literal = f"'{escaped}'"
+        else:
+            sql_literal = f"'{str(value)}'"
+        
+        return f"{sql_literal} AS {alias}"
     
     @classmethod
     def _parse_expression_value(cls, operator: str, value: Any, context: RenderContext) -> Optional[str]:
@@ -596,35 +625,6 @@ class ProjectExpressionParser(BaseExpressionParser):
         
         return cls._value_to_sql(value)
     
-    @classmethod
-    def _value_to_sql(cls, value: Any) -> str:
-        """
-        将值转换为 SQL 表示。
-        
-        Args:
-            value: 值
-            
-        Returns:
-            SQL 字面量
-        """
-        if value is None:
-            return 'NULL'
-        elif isinstance(value, bool):
-            return 'TRUE' if value else 'FALSE'
-        elif isinstance(value, (int, float)):
-            return str(value)
-        elif isinstance(value, str):
-            escaped = value.replace("'", "''")
-            return f"'{escaped}'"
-        elif isinstance(value, list):
-            items = [cls._value_to_sql(item) for item in value]
-            return f"({', '.join(items)})"
-        elif isinstance(value, dict):
-            import json
-            json_str = json.dumps(value)
-            escaped = json_str.replace("'", "''")
-            return f"'{escaped}'"
-        else:
-            return f"'{str(value)}'"
+
 
 

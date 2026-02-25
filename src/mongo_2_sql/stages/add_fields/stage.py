@@ -76,10 +76,10 @@ class AddFieldsStage(CTEStageProcessor):
         Returns:
             CTE SQL 内容
         """
-        from ...stages.project.expr import ProjectExpressionParser
+        from ...stages.add_fields.expr import AddFieldsExpressionParser
         
         # 解析添加的字段表达式
-        columns = ProjectExpressionParser.parse(stage_value, context, is_post_aggregation=False)
+        columns = AddFieldsExpressionParser.parse(stage_value, context)
         
         # 构建 CTE 的 SELECT 子句
         select_parts = []

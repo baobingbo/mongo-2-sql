@@ -4,6 +4,12 @@ Mongo to SQL - Examples
 
 使用示例和测试用例。
 """
+import sys
+from pathlib import Path
+
+# 1. 添加项目根目录
+project_root = Path(r"D:\projects\mongo-2-sql\mongo-2-sql\src")
+sys.path.insert(0, str(project_root))
 
 from mongo_2_sql import convert_mongo_pipeline_to_sql
 

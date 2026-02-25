@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mongo-2-sql"
-version = "0.1.4"
+version = "0.1.5"
 description = "A library to convert MongoDB aggregation pipelines to SQL parser"
 readme = "README.md"
 license = {text = "MIT License"}
@@ -27,6 +27,12 @@ classifiers = [
     "Topic :: Database",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
+
+[project.urls]
+Homepage = "https://github.com/baobingbo/mongo-2-sql"
+Documentation = "https://github.com/baobingbo/mongo-2-sql#readme"
+Repository = "https://github.com/baobingbo/mongo-2-sql.git"
+Issues = "https://github.com/baobingbo/mongo-2-sql/issues"
 
 # 配置 setuptools 特定的行为
 [tool.setuptools]

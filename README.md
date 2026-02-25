@@ -2,42 +2,21 @@
 
 Mongo to SQL 是一个将 MongoDB 聚合管道转换为 SQL 查询语句的工具。
 
-## 版本更新 v0.1.4
+## 项目仓库
+
+- **GitHub**: [baobingbo/mongo-2-sql](https://github.com/baobingbo/mongo-2-sql)
+
+## 版本更新 v0.1.5
 
 ### 新增功能
 
-#### 1. CTE（公用表表达式）统一处理
-- **$addFields、$project、$group 阶段现在使用 CTE 方式处理**
-- 将复杂的聚合管道拆分为多个SQL片段，使用 WITH 子句拼接
-- 自动管理 CTE 命名和依赖关系
-- 适用于多次投影、多层分组等复杂场景
-
-#### 2. 表达式解析器统一架构
-- **ExpressionResolver**: 统一的表达式解析器入口，避免 stage 之间相互 import
-- **BaseExpressionParser**: 基础表达式解析器基类，减少代码重复
-- 提供通用操作符集合、字段引用解析、值转换等基础功能
-
-#### 3. SQL 格式化输出
-- 使用 sqlparse 库自动格式化 SQL
-- SELECT、FROM、WHERE、GROUP BY 等关键字独占一行
-- 字段列表缩进对齐，提高可读性
-- WHERE 子句添加注释提示可扩展性
-
-#### 4. Project 阶段增强
-- 支持字段重命名语法: `{"new_name": "$old_name"}`
-- 聚合后字段引用自动处理（无需添加表前缀）
-- 支持包含模式和排除模式
-
-#### 5. Stage 解耦架构
-- 各 stage 表达式解析器通过统一的 ExpressionResolver 进行交互
-- 避免模块之间的循环依赖
-- 更易于扩展和维护
-
-### 问题修复
-
-- **修复 `_id` 字段双引号问题**: 不再使用 `"_id"`，改为 `_id`
-- **修复聚合后字段引用**: 聚合后的字段不再错误添加表前缀
-- **修复模块导入路径**: 统一使用相对导入，避免 "attempted relative import beyond top-level package" 错误
+#### 1. $addFields 阶段表达式与字面量语义
+- `$addFields` 使用独立的 `AddFieldsExpressionParser`，不再复用 `$project` 的解析逻辑，避免跨阶段耦合
+- `$addFields` 支持三类值：
+  - **字面量值**: 如 `{"score": 1}`, `{ "flag": true }`, `{ "text": "hello" }`，会直接转换为 `1 AS score`、`TRUE AS flag`、`'hello' AS text`
+  - **字段引用**: 如 `{ "cat": "$category" }`，会转换为 `t.category AS cat`
+  - **表达式**: 如 `{ "total": { "$add": [1, "$price"] } }` 或 `{ "isBig": { "$gt": ["$amount", 100] } }`
+- **仅 `$project` 阶段中**，`{"field": 1}` / `{"field": 0}` 仍然表示“包含/排除字段”；其他阶段（包括 `$addFields`）中，`1` 始终被视为字面量数值 1
 
 ## 功能特性
 
@@ -560,6 +539,13 @@ A: 在对应的表达式解析器中添加新的操作符处理逻辑，然后�
 MIT License - 详见 [LICENSE](LICENSE) 文件
 
 ## 变更日志
+
+### v0.1.5 (2025-02-23)
+
+**新增功能:**
+- addFields阶段独立解析器（AddFieldsExpressionParser），与 project 解耦
+- 支持字面量值、字段引用、表达式三类语义
+- 统一数值 1 为字面量（仅 $project 阶段保留包含/排除语义）
 
 ### v0.1.4 (2025-02-13)
 

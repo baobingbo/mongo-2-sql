@@ -42,14 +42,9 @@ class ProjectStage(CTEStageProcessor):
         
         # 检查是否在聚合后进行投影
         is_post_aggregation = context.has_aggregation and len(context.group_by_columns) > 0
-        
-        # 对于会改变字段结构的 $project，使用 CTE
-        if self.should_use_cte(stage_value, context):
-            self.process_with_cte(stage_value, context, self.build_cte_sql)
-        else:
-            # 传统的处理方式
-            self._process_traditional(stage_value, context, is_post_aggregation)
-    
+
+        self.process_with_cte(stage_value, context, self.build_cte_sql)
+
     def should_use_cte(self, stage_value: Any, context: RenderContext) -> bool:
         """
         判断是否应该使用 CTE 来处理此 $project 阶段。

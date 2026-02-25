@@ -1,3 +1,11 @@
+import sys
+from pathlib import Path
+
+# 1. 添加项目根目录
+project_root = Path(r"D:\projects\mongo-2-sql\mongo-2-sql\src")
+sys.path.insert(0, str(project_root))
+
+
 from mongo_2_sql import convert_mongo_pipeline_to_sql
 
 def print_separator(title):
@@ -19,7 +27,6 @@ def test_complex_pipeline():
                 "count": { "$sum": 1 }
             } 
         },
-        { "$project": { "name": 1, "category": 1, "amount": 1, "al": 1} },
         { "$sort": { "totalAmount": -1 } },
         { "$limit": 5 }
     ]
