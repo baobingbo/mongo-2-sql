@@ -32,15 +32,14 @@ class LimitStage(StageProcessor):
             stage_value: 限制数量
             context: 渲染上下文
         """
-        if not isinstance(stage_value, (int, float)):
-            raise ValueError("$limit stage value must be a number")
+        if isinstance(stage_value, bool) or not isinstance(stage_value, int):
+            raise ValueError("$limit stage value must be an integer (MongoDB spec)")
         
-        limit = int(stage_value)
-        
-        if limit < 0:
+        if stage_value < 0:
             raise ValueError("$limit value must be non-negative")
         
-        context.set_limit(limit)
+        # 多个 $limit 生效值为最小值（set_limit 内部取 min）
+        context.set_limit(stage_value)
     
     def validate(self, stage_value: Any) -> bool:
         """
@@ -52,10 +51,11 @@ class LimitStage(StageProcessor):
         Returns:
             是否有效
         """
-        if not isinstance(stage_value, (int, float)):
-            return False
-        
-        return int(stage_value) >= 0
+        return (
+            isinstance(stage_value, int)
+            and not isinstance(stage_value, bool)
+            and stage_value >= 0
+        )
 
 
 class SkipStage(StageProcessor):
@@ -81,15 +81,14 @@ class SkipStage(StageProcessor):
             stage_value: 跳过数量
             context: 渲染上下文
         """
-        if not isinstance(stage_value, (int, float)):
-            raise ValueError("$skip stage value must be a number")
+        if isinstance(stage_value, bool) or not isinstance(stage_value, int):
+            raise ValueError("$skip stage value must be an integer (MongoDB spec)")
         
-        skip = int(stage_value)
-        
-        if skip < 0:
+        if stage_value < 0:
             raise ValueError("$skip value must be non-negative")
         
-        context.set_offset(skip)
+        # 多个 $skip 累加（set_offset 内部累加）
+        context.set_offset(stage_value)
     
     def validate(self, stage_value: Any) -> bool:
         """
@@ -101,7 +100,8 @@ class SkipStage(StageProcessor):
         Returns:
             是否有效
         """
-        if not isinstance(stage_value, (int, float)):
-            return False
-        
-        return int(stage_value) >= 0
+        return (
+            isinstance(stage_value, int)
+            and not isinstance(stage_value, bool)
+            and stage_value >= 0
+        )

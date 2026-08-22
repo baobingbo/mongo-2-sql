@@ -1,67 +1,79 @@
-# Python
+# ── Python ─────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.pyd
+*.cpython-*.so
 .Python
-build/
 develop-eggs/
-dist/
-downloads/
-eggs/
 .eggs/
+*.egg
+*.egg-info/
+.installed.cfg
 lib/
 lib64/
 parts/
 sdist/
 var/
 wheels/
-*.egg-info/
-.installed.cfg
-*.egg
 MANIFEST
 
-# Virtual Environment
+# ── 虚拟环境 ────────────────────────────────────────────
 .venv/
 venv/
 ENV/
 env/
 
-# IDE
-.idea/
-.vscode/
-*.swp
-*.swo
-*~
+# ── 构建产物 ────────────────────────────────────────────
+build/
+dist/
+*.whl
+*.tar.gz
 
-# Testing
+# ── 发布凭据（含 API token，严禁提交）────────────────────
+.pypirc
+
+# ── 测试 / 质量工具缓存 ─────────────────────────────────
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pytype/
 .coverage
+.coverage.*
 htmlcov/
 .tox/
 .nox/
 
-# Distribution / packaging
-*.whl
+# ── 工具/会话状态目录（AgentTeams、DSH、工作记忆）────────
+.agent-teams/
+.workbuddy/
+.dsh-filess/
 
-# Type checking
-.mypy_cache/
-.pytype/
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Project specific
+# ── IDE / 编辑器 ────────────────────────────────────────
+.idea/
+.vscode/
 .history/
 .qoder/
-src123/
-src2/
-src3/
-test_*.py
-debug_*.py
-detailed_debug.py
+*.swp
+*.swo
+*~
 
-# Build
-*.pyd
-*.cpython-*.so
+# ── 操作系统 ────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+nul
+
+# ── 日志 / 临时文件 ─────────────────────────────────────
+*.log
+nohup.out
+*.tmp
+
+# ── 项目根目录的调试脚本（仅限根目录，不影响 tests/）────
+/test_*.py
+/debug_*.py
+/detailed_debug.py
+/src123/
+/src2/
+/src3/

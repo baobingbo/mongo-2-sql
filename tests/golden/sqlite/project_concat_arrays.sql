@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT (SELECT JSON_GROUP_ARRAY(value) FROM (SELECT value, key FROM JSON_EACH(t.tags) UNION ALL SELECT value, key FROM JSON_EACH(t.tags))) AS "all" FROM users AS t WHERE 1=1 AND (t._id = 5)) SELECT * FROM cte_1 AS t

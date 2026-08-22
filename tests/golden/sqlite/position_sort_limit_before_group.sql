@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT t.category AS _id, COUNT(*) AS n, SUM(t.age) AS sum_age FROM (SELECT * FROM users AS t ORDER BY t.age DESC LIMIT 4) AS t GROUP BY t.category) SELECT * FROM cte_1 AS t ORDER BY t._id ASC

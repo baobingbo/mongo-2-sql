@@ -7,7 +7,7 @@
                 "count": { "$sum": 1 }
             } 
         },
-        { "$project": { "name": 1, "category": 1, "amount": 1, "al": 1} },
+        { "$project": { "_id": 1, "totalAmount": 1, "count": 1 } },
         { "$sort": { "totalAmount": -1 } },
         { "$limit": 5 }
     ]

@@ -4,21 +4,21 @@ CTE Manager Module
 统一管理 CTE（Common Table Expressions）的创建和使用。
 """
 
-from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
+
 
 @dataclass
 class CTEInfo:
     """CTE 信息"""
     name: str
     sql: str
-    dependencies: List[str]  # 依赖的其他 CTE 名称
+    dependencies: list[str]  # 依赖的其他 CTE 名称
 
 class CTEManager:
     """CTE 管理器"""
     
     def __init__(self):
-        self.ctes: List[CTEInfo] = []
+        self.ctes: list[CTEInfo] = []
         self.cte_counter: int = 0
     
     def generate_name(self) -> str:
@@ -26,7 +26,7 @@ class CTEManager:
         self.cte_counter += 1
         return f"cte_{self.cte_counter}"
     
-    def add_cte(self, sql: str, dependencies: List[str] = None) -> str:
+    def add_cte(self, sql: str, dependencies: list[str] | None = None) -> str:
         """
         添加一个新的 CTE
         
@@ -46,7 +46,7 @@ class CTEManager:
         self.ctes.append(cte_info)
         return cte_name
     
-    def get_all_ctes(self) -> List[CTEInfo]:
+    def get_all_ctes(self) -> list[CTEInfo]:
         """获取所有 CTE 信息"""
         return self.ctes.copy()
     

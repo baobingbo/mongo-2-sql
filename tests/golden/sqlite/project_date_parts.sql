@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT CAST(STRFTIME('%Y', t.order_date) AS INTEGER) AS y, CAST(STRFTIME('%m', t.order_date) AS INTEGER) AS m, CAST(STRFTIME('%d', t.order_date) AS INTEGER) AS d, CAST(STRFTIME('%H', t.order_date) AS INTEGER) AS h, CAST(STRFTIME('%M', t.order_date) AS INTEGER) AS mi, CAST(STRFTIME('%S', t.order_date) AS INTEGER) AS s FROM orders AS t) SELECT * FROM cte_1 AS t

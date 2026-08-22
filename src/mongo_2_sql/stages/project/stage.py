@@ -4,9 +4,10 @@ Project Stage Processor Module
 处理 MongoDB $project 阶段，对应 SQL 的 SELECT 子句。
 """
 
-from typing import Any, Dict
+from typing import Any
 
 from ...core.cte_stage_base import CTEStageProcessor
+from ...core.query_block import QueryBlock
 from ...core.stage_base import RenderContext
 from .expr import ProjectExpressionParser
 
@@ -40,9 +41,6 @@ class ProjectStage(CTEStageProcessor):
         if not isinstance(stage_value, dict):
             raise ValueError("$project stage value must be a document")
         
-        # 检查是否在聚合后进行投影
-        is_post_aggregation = context.has_aggregation and len(context.group_by_columns) > 0
-
         self.process_with_cte(stage_value, context, self.build_cte_sql)
 
     def should_use_cte(self, stage_value: Any, context: RenderContext) -> bool:
@@ -60,7 +58,7 @@ class ProjectStage(CTEStageProcessor):
             return False
         return self._should_use_cte(stage_value, context)
     
-    def _should_use_cte(self, stage_value: Dict[str, Any], context: RenderContext) -> bool:
+    def _should_use_cte(self, stage_value: dict[str, Any], context: RenderContext) -> bool:
         """
         判断是否应该使用 CTE 来处理此 $project 阶段。
         
@@ -82,10 +80,7 @@ class ProjectStage(CTEStageProcessor):
             return True
             
         # 如果来自 CTE（即前面有其他阶段创建了中间表），也使用 CTE
-        if context.from_table and context.from_table.startswith('cte_'):
-            return True
-            
-        return False
+        return bool(context.from_table and context.from_table.startswith('cte_'))
     
     def build_cte_sql(self, stage_value: Any, context: RenderContext,
                      original_from_table: str, original_from_alias: str) -> str:
@@ -103,33 +98,28 @@ class ProjectStage(CTEStageProcessor):
         """
         # 检查是否在聚合后进行投影
         is_post_aggregation = context.has_aggregation and len(context.group_by_columns) > 0
-        
+
         # 解析投影表达式
         columns = ProjectExpressionParser.parse(stage_value, context, is_post_aggregation)
-        
-        # 构建 CTE 的 SELECT 子句
-        cte_select = "SELECT " + ", ".join(columns)
-        cte_from = f"FROM {original_from_table}"
-        if original_from_alias:
-            cte_from += f" AS {original_from_alias}"
-        
-        cte_sql = f"{cte_select}\n{cte_from}"
-        
-        # 添加 WHERE 条件（如果有）
-        if context.where_conditions:
-            where_clause = "WHERE\n" + " AND ".join(["1=1\n"] + context.where_conditions)
-            cte_sql += f"\n{where_clause}"
-        
-        # 如果有 GROUP BY，也添加进去
-        if context.group_by_columns:
-            group_clause = "GROUP BY\n" + ", ".join(context.group_by_columns)
-            cte_sql += f"\n{group_clause}"
-        
-        return cte_sql
+
+        # 统一由 QueryBlock 拼装（排除模式退化 SELECT *，GROUP BY 随投影保留）
+        return QueryBlock(
+            select_columns=columns if columns else ["*"],
+            from_table=original_from_table,
+            from_alias=original_from_alias,
+            joins=list(context.joins),
+            where_conditions=list(context.where_conditions),
+            group_by_columns=list(context.group_by_columns),
+            # 上游位置语义随 CTE 固化
+            order_by_columns=list(context.order_by_columns),
+            limit_value=context.limit_value,
+            offset_value=context.offset_value,
+            dialect=context.dialect,
+        ).render()
     
 
     
-    def _process_traditional(self, stage_value: Dict[str, Any], context: RenderContext, is_post_aggregation: bool) -> None:
+    def _process_traditional(self, stage_value: dict[str, Any], context: RenderContext, is_post_aggregation: bool) -> None:
         """
         传统方式处理 $project 阶段。
         
@@ -186,11 +176,7 @@ class ProjectStage(CTEStageProcessor):
             # - true / false
             # - 表达式对象
             # - 字段引用字符串
-            if isinstance(value, (int, bool)):
-                continue
-            elif isinstance(value, str):
-                continue
-            elif isinstance(value, dict):
+            if isinstance(value, (int, bool, str, dict)):
                 continue
             else:
                 return False

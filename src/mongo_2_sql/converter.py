@@ -4,20 +4,20 @@ Converter Module
 MongoDB 聚合管道到 SQL 查询的主要转换入口。
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from .core.pipeline_runtime import PipelineRuntime
-from .core.stage_base import RenderContext
 from .core.stage_loader import StageLoader
-from .renderer.sqlite import SQLiteRenderer
+from .renderer import get_renderer
 
 
 def convert_mongo_pipeline_to_sql(
-    pipeline: List[Dict[str, Any]],
+    pipeline: list[dict[str, Any]],
     collection_name: str,
     dialect: str = 'sqlite',
-    validate: bool = True
-) -> Tuple[str, Dict[str, Any]]:
+    validate: bool = True,
+    stage_loader: StageLoader | None = None
+) -> tuple[str, dict[str, Any]]:
     """
     将 MongoDB 聚合管道转换为 SQL 查询。
     
@@ -57,8 +57,8 @@ def convert_mongo_pipeline_to_sql(
     if validate:
         _validate_pipeline(pipeline)
     
-    # 创建管道运行时
-    runtime = PipelineRuntime(collection_name)
+    # 创建管道运行时（依据方言创建对应 dialect 对象）
+    runtime = PipelineRuntime(collection_name, stage_loader=stage_loader, dialect=dialect)
     
     # 执行管道
     context = runtime.execute(pipeline)
@@ -68,19 +68,15 @@ def convert_mongo_pipeline_to_sql(
         errors = runtime.get_errors()
         raise RuntimeError(f"Pipeline conversion failed: {'; '.join(errors)}")
     
-    # 生成 SQL
-    if dialect == 'sqlite':
-        renderer = SQLiteRenderer()
-        sql = renderer.render(context)
-    else:
-        # 默认使用上下文的 to_sql 方法
-        sql = context.to_sql()
+    # 生成 SQL（依据方言选择渲染器）
+    renderer = get_renderer(dialect)
+    sql = renderer.render(context)
     
     # 构建元数据
     metadata = {
         'dialect': dialect,
         'collection': collection_name,
-        'stages_processed': len(pipeline),
+        'stages_processed': runtime.processed_stages,
         'has_aggregation': context.has_aggregation,
         'warnings': runtime.get_warnings(),
         'select_columns': context.select_columns,
@@ -94,7 +90,7 @@ def convert_mongo_pipeline_to_sql(
     return sql, metadata
 
 
-def _validate_pipeline(pipeline: List[Dict[str, Any]]) -> None:
+def _validate_pipeline(pipeline: list[dict[str, Any]]) -> None:
     """
     验证聚合管道格式。
     
@@ -114,7 +110,7 @@ def _validate_pipeline(pipeline: List[Dict[str, Any]]) -> None:
         if len(stage) != 1:
             raise ValueError(f"Stage {index}: Expected exactly one stage operator, got {len(stage)}")
         
-        stage_name = list(stage.keys())[0]
+        stage_name = next(iter(stage))
         
         if not stage_name.startswith('$'):
             raise ValueError(f"Stage {index}: Stage name must start with '$', got '{stage_name}'")
@@ -130,7 +126,7 @@ class MongoToSQLConverter:
     def __init__(
         self,
         dialect: str = 'sqlite',
-        stage_loader: Optional[StageLoader] = None
+        stage_loader: StageLoader | None = None
     ):
         """
         初始化转换器。
@@ -141,14 +137,14 @@ class MongoToSQLConverter:
         """
         self.dialect = dialect
         self.stage_loader = stage_loader or StageLoader()
-        self.renderer = SQLiteRenderer() if dialect == 'sqlite' else None
+        self.renderer = get_renderer(dialect)
     
     def convert(
         self,
-        pipeline: List[Dict[str, Any]],
+        pipeline: list[dict[str, Any]],
         collection_name: str,
         validate: bool = True
-    ) -> Tuple[str, Dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any]]:
         """
         转换聚合管道为 SQL。
         
@@ -164,12 +160,13 @@ class MongoToSQLConverter:
             pipeline=pipeline,
             collection_name=collection_name,
             dialect=self.dialect,
-            validate=validate
+            validate=validate,
+            stage_loader=self.stage_loader,
         )
     
     def convert_single_stage(
         self,
-        stage: Dict[str, Any],
+        stage: dict[str, Any],
         collection_name: str
     ) -> str:
         """
@@ -182,15 +179,19 @@ class MongoToSQLConverter:
         Returns:
             SQL 片段
         """
-        runtime = PipelineRuntime(collection_name, self.stage_loader)
+        if not isinstance(stage, dict) or len(stage) != 1:
+            raise ValueError("convert_single_stage expects a single stage document")
+        
+        runtime = PipelineRuntime(collection_name, self.stage_loader, dialect=self.dialect)
         context = runtime.execute([stage])
         
-        if self.renderer:
-            return self.renderer.render(context)
+        # 单阶段转换同样不能吞掉阶段错误
+        if runtime.has_errors():
+            raise RuntimeError(f"Stage conversion failed: {'; '.join(runtime.get_errors())}")
         
-        return context.to_sql()
+        return self.renderer.render(context)
     
-    def get_supported_stages(self) -> List[str]:
+    def get_supported_stages(self) -> list[str]:
         """
         获取支持的阶段列表。
         
@@ -214,64 +215,79 @@ class MongoToSQLConverter:
 
 # 便捷函数
 
-def mongo_match_to_sql(match_spec: Dict[str, Any], table_name: str = 't') -> str:
+def mongo_match_to_sql(
+    match_spec: dict[str, Any],
+    table_name: str = 't',
+    dialect: str = 'sqlite'
+) -> str:
     """
     将 MongoDB $match 规范转换为 SQL WHERE 子句。
     
     Args:
         match_spec: $match 规范
         table_name: 表别名
+        dialect: SQL 方言（影响字符串转义 / LIKE ESCAPE / 保留字引用）
         
     Returns:
         SQL WHERE 子句（不包含 WHERE 关键字）
     """
-    from ..stages.match.expr import MatchExpressionParser
-    from ...core.stage_base import RenderContext
+    from .core.stage_base import RenderContext
+    from .dialects import get_dialect
+    from .stages.match.expr import MatchExpressionParser
     
-    context = RenderContext(from_alias=table_name)
+    context = RenderContext(from_alias=table_name, dialect=get_dialect(dialect))
     condition = MatchExpressionParser.parse(match_spec, context)
     
     return condition
 
 
-def mongo_project_to_sql(project_spec: Dict[str, Any], table_name: str = 't') -> List[str]:
+def mongo_project_to_sql(
+    project_spec: dict[str, Any],
+    table_name: str = 't',
+    dialect: str = 'sqlite'
+) -> list[str]:
     """
     将 MongoDB $project 规范转换为 SQL SELECT 列。
     
     Args:
         project_spec: $project 规范
         table_name: 表别名
+        dialect: SQL 方言
         
     Returns:
         SQL SELECT 列列表
     """
-    from ..stages.project.expr import ProjectExpressionParser
-    from ...core.stage_base import RenderContext
+    from .core.stage_base import RenderContext
+    from .dialects import get_dialect
+    from .stages.project.expr import ProjectExpressionParser
     
-    context = RenderContext(from_alias=table_name)
+    context = RenderContext(from_alias=table_name, dialect=get_dialect(dialect))
     columns = ProjectExpressionParser.parse(project_spec, context)
     
     return columns
 
 
 def mongo_group_to_sql(
-    group_spec: Dict[str, Any],
-    table_name: str = 't'
-) -> Tuple[List[str], List[str]]:
+    group_spec: dict[str, Any],
+    table_name: str = 't',
+    dialect: str = 'sqlite'
+) -> tuple[list[str], list[str]]:
     """
     将 MongoDB $group 规范转换为 SQL GROUP BY 和 SELECT。
     
     Args:
         group_spec: $group 规范
         table_name: 表别名
+        dialect: SQL 方言
         
     Returns:
         (group_by_columns, select_columns) 元组
     """
-    from ..stages.group.expr import GroupExpressionParser
-    from ...core.stage_base import RenderContext
+    from .core.stage_base import RenderContext
+    from .dialects import get_dialect
+    from .stages.group.expr import GroupExpressionParser
     
-    context = RenderContext(from_alias=table_name)
+    context = RenderContext(from_alias=table_name, dialect=get_dialect(dialect))
     group_by, select, _ = GroupExpressionParser.parse(group_spec, context)
     
     return group_by, select

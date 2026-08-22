@@ -1,0 +1,1 @@
+SELECT * FROM users AS t WHERE 1=1 AND (LOWER(t.name) LIKE LOWER('o%') ESCAPE '\')

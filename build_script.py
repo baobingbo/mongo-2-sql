@@ -1,163 +1,284 @@
 #!/usr/bin/env python3
 """
-构建测试脚本 - 测试打包配置是否正确
+构建脚本 - 打包配置检查 + wheel/sdist 构建 + 可选 PyPI 上传。
+
+所有输出使用纯 ASCII（避免 Windows GBK 控制台编码崩溃）。
+所有路径锚定到项目根目录（脚本所在目录），不依赖调用方 cwd。
+
+用法:
+    python build_script.py            # 检查 + 构建 + 交互选择上传平台
+    python build_script.py --no-upload  # 跳过上传（只构建）
+    python build_script.py --repo pypi_test  # 直接上传到指定仓库，不再询问
+
+构建完成后的平台选择（交互模式）：
+    从 .pypirc（项目根优先，其次用户主目录）读取 [distutils] index-servers，
+    列出所有已配置平台（如 pypi / pypi_test），输入序号或平台名上传，
+    回车 / n / 超时 = 跳过。
+
+上传凭据（按优先级）：
+    1. --repo <name>  -> twine --repository <name>（需在 .pypirc 中配置该 index）
+    2. .pypirc 中对应 section 的 username/password
+    3. 环境变量 PYPI_API_TOKEN / TWINE_USERNAME+TWINE_PASSWORD -> 官方 PyPI
 """
 
-import os
-import sys
-import subprocess
-import shutil
-from pathlib import Path
+from __future__ import annotations
+
 import glob
+import os
+import shutil
+import subprocess
+import sys
 import threading
+import zipfile
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+PACKAGE_DIR = PROJECT_ROOT / "src" / "mongo_2_sql"
+DIST_DIR = PROJECT_ROOT / "dist"
 
 
-def test_build_process():
-    """测试构建过程"""
+def check_project() -> bool:
+    """检查打包所需的关键文件是否存在。"""
     print("=" * 60)
-    print("构建过程测试")
-    print("=" * 60)
-    
-    # 检查当前目录
-    current_dir = Path.cwd()
-    
-    # 检查 setup.py 是否存在
-    setup_py = current_dir / "setup.py"
-    if not setup_py.exists():
-        print("❌ setup.py 不存在")
-        return
-    
-    print(f"✅ 找到 setup.py: {setup_py}")
-    
-    current_dir = current_dir.joinpath("src")
-    print(f"当前目录: {current_dir}")
-    # 检查 pyproject.toml
-    pyproject_toml = current_dir / "pyproject.toml"
-    if pyproject_toml.exists():
-        print(f"✅ 找到 pyproject.toml: {pyproject_toml}")
-    
-    # 检查 MANIFEST.in
-    manifest_in = current_dir / "MANIFEST.in"
-    if manifest_in.exists():
-        print(f"✅ 找到 MANIFEST.in: {manifest_in}")
-    
-    print()
-    print("📋 当前 .c 文件列表:")
-    for c_file in current_dir.rglob("*.c"):
-        print(f"  - {c_file}")
-    
-    print()
-    print("📋 mongo_2_sql 目录下的 .c 文件:")
-    mongo_dir = current_dir / "mongo_2_sql"
-    if mongo_dir.exists():
-        for c_file in mongo_dir.rglob("*.c"):
-            print(f"  - {c_file}")
-    
-    print()
-    print("📋 mongo_2_sql 目录下的 .py 文件:")
-    if mongo_dir.exists():
-        py_count = 0
-        for py_file in mongo_dir.rglob("*.py"):
-            if py_count < 10:  # 只显示前10个
-                print(f"  - {py_file}")
-            py_count += 1
-        if py_count > 10:
-            print(f"  ... 还有 {py_count - 10} 个 .py 文件")
-        print(f"  总共: {py_count} 个 .py 文件")
-    
-    print()
-    print("=" * 60)
-    print("💡 预期行为:")
-    print("- 构建时，选定的 .py 文件会被编译成 .c 文件")
-    print("- 打包到 tar.gz 时，只包含 .c 文件，不包含 .py 源码")
-    print("- 构建完成后，临时生成的 .c 文件会被清理")
-    print("- 保留 __init__.py 文件以维持包结构")
+    print("Project checks")
     print("=" * 60)
 
-
-def build_package():
-    """执行构建命令"""
-    print("\n🔧 开始构建包...")
-    
-    try:
-        # 清理之前的构建产物
-        if os.path.exists("build"):
-            shutil.rmtree("build")
-            print("✅ 清理 build 目录")
-        
-        if os.path.exists("dist"):
-            shutil.rmtree("dist")
-            print("✅ 清理 dist 目录")
-        
-        if glob.glob("*.egg-info"):
-            for egg_info in glob.glob("*.egg-info"):
-                shutil.rmtree(egg_info)
-                print(f"✅ 清理 {egg_info}")
-        
-        # 执行构建命令
-        result = subprocess.run([
-            "uv", "build", 
-        ], capture_output=True, text=True, cwd=os.getcwd())
-        
-        if result.returncode == 0:
-            print("✅ 构建成功!")
-            print("构建输出:")
-            print(result.stdout)
-            
-            # 检查生成的文件
-            dist_dir = Path("dist")
-            if dist_dir.exists():
-                print(f"\n📦 生成的分发文件:")
-                for file in dist_dir.iterdir():
-                    print(f"  - {file} ({file.stat().st_size} bytes)")
-            for egg_info in glob.glob("src/**/*.egg-info", recursive=True):
-                shutil.rmtree(egg_info)
+    ok = True
+    for label, path in (
+        ("pyproject.toml", PROJECT_ROOT / "pyproject.toml"),
+        ("README.md", PROJECT_ROOT / "README.md"),
+        ("src/mongo_2_sql package", PACKAGE_DIR),
+        ("src/mongo_2_sql/__init__.py", PACKAGE_DIR / "__init__.py"),
+    ):
+        if path.exists():
+            print(f"[OK]   {label}: {path}")
         else:
-            print("❌ 构建失败!")
-            print("错误输出:")
-            print(result.stderr)
-            
-    except FileNotFoundError:
-        print("❌ 找不到 Python 解释器，请确保虚拟环境已激活")
-    except Exception as e:
-        print(f"❌ 构建过程中出现错误: {e}")
+            print(f"[MISS] {label}: {path}")
+            ok = False
+
+    py_files = sorted(PACKAGE_DIR.rglob("*.py")) if PACKAGE_DIR.exists() else []
+    print(f"[INFO] {len(py_files)} .py files under src/mongo_2_sql")
+    for f in py_files[:10]:
+        print(f"       - {f.relative_to(PROJECT_ROOT)}")
+    if len(py_files) > 10:
+        print(f"       ... and {len(py_files) - 10} more")
+
+    # 本项目为纯 Python 包（无 Cython 编译步骤）
+    c_files = list(PACKAGE_DIR.rglob("*.c")) if PACKAGE_DIR.exists() else []
+    if c_files:
+        print(f"[WARN] unexpected C sources: {[str(f) for f in c_files]}")
+    else:
+        print("[INFO] no C sources (pure Python package)")
+
+    return ok
 
 
-def upload_to_pypi() -> None:
-    """将当前 dist 中的包上传到 PyPI。"""
-    print("\n🚀 开始上传到 PyPI...")
-    try:
-        # 使用 twine 上传到 PyPI（需要提前安装并配置 .pypirc）
+def build_package() -> bool:
+    """清理旧产物并用 python -m build 构建 wheel + sdist。"""
+    print()
+    print("=" * 60)
+    print("Building sdist + wheel")
+    print("=" * 60)
+
+    for target in (
+        PROJECT_ROOT / "build",
+        DIST_DIR,
+    ):
+        if target.exists():
+            shutil.rmtree(target)
+            print(f"[OK]   removed {target.name}/")
+
+    for egg_info in glob.glob(str(PROJECT_ROOT / "src" / "*.egg-info")):
+        shutil.rmtree(egg_info)
+        print(f"[OK]   removed {Path(egg_info).name}/")
+
+    # 优先 python -m build；未安装时回退到 uv build
+    result = subprocess.run(
+        [sys.executable, "-m", "build"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0 and "No module named build" in result.stderr:
+        print("[INFO] python -m build unavailable, falling back to uv build")
         result = subprocess.run(
-            [sys.executable, "-m", "twine", "upload", "dist/*"],
+            ["uv", "build"],
+            cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
-            cwd=os.getcwd(),
+            check=False,
         )
-        if result.returncode == 0:
-            print("✅ 上传成功！")
-            print(result.stdout)
-        else:
-            print("❌ 上传失败！")
-            print(result.stderr)
-    except FileNotFoundError:
-        print("❌ 未找到 twine，请先安装: pip install twine")
-    except Exception as e:
-        print(f"❌ 上传过程中出现错误: {e}")
+    if result.returncode != 0:
+        print("[FAIL] build failed:")
+        print(result.stderr)
+        return False
+
+    print("[OK]   build succeeded")
+    for f in sorted(DIST_DIR.iterdir()) if DIST_DIR.exists() else []:
+        print(f"       - {f.name} ({f.stat().st_size} bytes)")
+
+    # 真实校验 wheel 内容：必须包含包入口，且不能混入构建垃圾
+    wheels = sorted(DIST_DIR.glob("*.whl")) if DIST_DIR.exists() else []
+    if not wheels:
+        print("[FAIL] no wheel produced")
+        return False
+    for wheel in wheels:
+        with zipfile.ZipFile(wheel) as zf:
+            names = zf.namelist()
+        has_pkg = any(n.startswith("mongo_2_sql/") and n.endswith(".py") for n in names)
+        junk = [n for n in names if n.endswith((".pyc", ".c")) or "/build/" in n]
+        if not has_pkg:
+            print(f"[FAIL] {wheel.name}: package sources missing")
+            return False
+        if junk:
+            print(f"[FAIL] {wheel.name}: junk files inside: {junk}")
+            return False
+        print(f"[OK]   {wheel.name}: {len(names)} entries, package sources verified")
+    return True
 
 
-def prompt_upload_to_pypi(timeout: int = 30) -> None:
-    """在命令行中交互式询问是否上传到 PyPI。
+def load_pypirc_repos() -> dict[str, str]:
+    """解析 .pypirc（项目根优先，其次主目录），返回 {平台名: 上传URL}（保持配置顺序）。"""
+    import configparser
 
-    - 输入 y 或 Y: 执行上传
-    - 输入其他任意键: 直接退出
-    - 30 秒内无输入: 超时退出
+    for pypirc in (PROJECT_ROOT / ".pypirc", Path.home() / ".pypirc"):
+        if not pypirc.exists():
+            continue
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(pypirc, encoding="utf-8")
+        except configparser.Error as e:
+            print(f"[WARN] cannot parse {pypirc}: {e}")
+            return {}
+        names = []
+        if cp.has_section("distutils") and cp.has_option("distutils", "index-servers"):
+            names = [n.strip() for n in cp.get("distutils", "index-servers").splitlines() if n.strip()]
+        repos = {n: (cp.get(n, "repository", fallback="").strip() or "(no repository URL)") for n in names}
+        if repos:
+            return repos
+    return {}
+
+
+def describe_upload_target(repo: str | None) -> str:
+    """探测并描述 twine 将上传到的平台/仓库。"""
+    if repo:
+        url = load_pypirc_repos().get(repo)
+        return f"repository '{repo}'" + (f" -> {url}" if url else " (not found in .pypirc; twine will resolve it)")
+    if os.environ.get("PYPI_API_TOKEN") or os.environ.get("TWINE_PASSWORD"):
+        return "https://upload.pypi.org/ (official PyPI, via API token env)"
+    for pypirc in (PROJECT_ROOT / ".pypirc", Path.home() / ".pypirc"):
+        if pypirc.exists():
+            return f".pypirc configured: {pypirc} (index-servers apply)"
+    return "official PyPI (pypi.org) - no credentials found; set PYPI_API_TOKEN or .pypirc"
+
+
+def _pypirc_repo_config(repo: str | None) -> dict[str, str] | None:
+    """从 .pypirc（项目根优先，其次主目录）读取指定仓库的完整配置。
+
+    twine 本身只认 ~/.pypirc；为支持项目根的 .pypirc，这里自行解析后
+    把 URL / 凭据显式传给 twine（--repository <URL> + TWINE_USERNAME/PASSWORD 环境变量）。
     """
-    print("\n是否将当前构建上传到 PyPI? [y/N] (30 秒后自动取消)")
+    import configparser
 
-    user_input = {"value": None}
+    if not repo:
+        return None
+    for pypirc in (PROJECT_ROOT / ".pypirc", Path.home() / ".pypirc"):
+        if not pypirc.exists():
+            continue
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(pypirc, encoding="utf-8")
+        except configparser.Error:
+            continue
+        if cp.has_section(repo):
+            return {
+                "pypirc_path": str(pypirc),
+                "repository": cp.get(repo, "repository", fallback="").strip(),
+                "username": cp.get(repo, "username", fallback="").strip(),
+                "password": cp.get(repo, "password", fallback="").strip(),
+            }
+    return None
 
-    def _read_input():
+
+def upload_to_pypi(repo: str | None = None) -> None:
+    """将 dist 中真实存在的分发文件上传到 twine 仓库（需预装 twine + 凭据）。"""
+    print()
+    print("Uploading...")
+    print(f"[INFO] target: {describe_upload_target(repo)}")
+    files = sorted(glob.glob(str(DIST_DIR / "*.whl"))) + sorted(
+        glob.glob(str(DIST_DIR / "*.tar.gz"))
+    )
+    if not files:
+        print("[FAIL] nothing to upload (dist/ is empty)")
+        return
+    cfg = _pypirc_repo_config(repo)
+    if cfg and cfg["password"].startswith("<") and cfg["password"].endswith(">"):
+        print(f"[FAIL] .pypirc repository '{repo}' password is still a placeholder (<...>)")
+        print("       create an API token and fill it into .pypirc, then retry:")
+        print("       pypi      -> https://pypi.org/manage/account/token/")
+        print("       pypi_test -> https://test.pypi.org/manage/account/token/")
+        return
+    print(f"[INFO] uploading: {[Path(f).name for f in files]}")
+    # --disable-progress-bar: rich 进度条在 Windows GBK 控制台会 UnicodeEncodeError
+    cmd = [sys.executable, "-m", "twine", "upload", "--non-interactive", "--disable-progress-bar"]
+    env = os.environ.copy()
+    tmp_home: str | None = None
+    if cfg and repo:
+        # twine 只读 HOME 下的 .pypirc：把项目 .pypirc 复制到临时 HOME，
+        # 让 --repository <name> 能在其中找到 section（不改用户真实配置）。
+        import shutil as _shutil
+        import tempfile
+
+        tmp_home = tempfile.mkdtemp(prefix="twine-home-")
+        _shutil.copyfile(cfg["pypirc_path"], Path(tmp_home) / ".pypirc")
+        env["USERPROFILE"] = tmp_home  # Windows
+        env["HOME"] = tmp_home  # POSIX
+        cmd += ["--repository", repo]
+    elif repo:
+        cmd += ["--repository", repo]
+    cmd += files
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+    except FileNotFoundError:
+        print("[FAIL] twine not found; install it with: pip install twine")
+        return
+    finally:
+        if tmp_home:
+            import shutil as _shutil
+
+            _shutil.rmtree(tmp_home, ignore_errors=True)
+    if result.returncode == 0:
+        print("[OK]   upload succeeded")
+        print(result.stdout)
+    else:
+        print("[FAIL] upload failed (twine output):")
+        for stream in (result.stdout, result.stderr):
+            if stream.strip():
+                print(stream.rstrip())
+        blob = result.stdout + result.stderr
+        if "timed out" in blob or "NameResolutionError" in result.stderr:
+            print("       hint: network unreachable - check proxy/VPN, then retry")
+        if "403" in blob or "401" in blob:
+            print("       hint: authentication rejected by the server.")
+            print("       - pypi 与 pypi_test 的 token 不通用，需在各自平台单独创建:")
+            print("         pypi      -> https://pypi.org/manage/account/token/")
+            print("         pypi_test -> https://test.pypi.org/manage/account/token/")
+            print("       - 检查 .pypirc 对应 section 的 password 是否复制完整（无空格/换行）")
+
+
+def _read_line(timeout: int) -> str | None:
+    """读取一行输入；超时或 EOF 返回 None。"""
+    user_input: dict[str, str | None] = {"value": None}
+
+    def _read_input() -> None:
         try:
             user_input["value"] = input().strip()
         except EOFError:
@@ -166,19 +287,72 @@ def prompt_upload_to_pypi(timeout: int = 30) -> None:
     t = threading.Thread(target=_read_input, daemon=True)
     t.start()
     t.join(timeout)
-
     if t.is_alive():
-        print("\n⏰ 30 秒内未输入，取消上传。")
-        return
+        return None
+    return user_input["value"]
 
-    choice = user_input["value"] or ""
-    if choice.lower() == "y":
-        upload_to_pypi()
+
+def prompt_upload_to_pypi(repo: str | None = None, timeout: int = 30) -> None:
+    """构建完成后选择上传平台。
+
+    - 已给 --repo：校验后直接上传；
+    - 否则列出 .pypirc 中全部平台，输入序号/名称上传，回车/n/超时跳过。
+    """
+    repos = load_pypirc_repos()
+    if repo:
+        if repos and repo not in repos:
+            print(f"\n[FAIL] --repo '{repo}' not in .pypirc (available: {', '.join(repos)})")
+            return
+        upload_to_pypi(repo)
+        return
+    print()
+    if repos:
+        print("Build complete. Choose upload platform:")
+        for i, (name, url) in enumerate(repos.items(), 1):
+            print(f"  {i}) {name:<10} -> {url}")
     else:
-        print("未选择上传，脚本结束。")
+        print("Build complete. No .pypirc found; default target is official PyPI (needs token).")
+    print(f"  Enter a number/name to upload, [n] to skip (default, auto-cancel after {timeout}s)")
+    answer = _read_line(timeout)
+    if answer is None:
+        print("No input, upload skipped.")
+        return
+    a = answer.strip().lower()
+    if not a or a in ("n", "q", "skip"):
+        print("Upload skipped.")
+        return
+    target: str | None = None
+    if a.isdigit():
+        idx = int(a)
+        if 1 <= idx <= len(repos):
+            target = list(repos)[idx - 1]
+    elif a in repos:
+        target = a
+    if target is None:
+        print(f"[FAIL] invalid choice '{answer}', upload skipped.")
+        return
+    upload_to_pypi(target)
+
+
+def main(argv: list[str]) -> int:
+    repo = None
+    if "--repo" in argv:
+        i = argv.index("--repo")
+        if i + 1 >= len(argv):
+            print("[FAIL] --repo requires a repository name (from .pypirc)")
+            return 1
+        repo = argv[i + 1]
+        argv = argv[:i] + argv[i + 2:]
+    if not check_project():
+        print()
+        print("Project checks failed; aborting.")
+        return 1
+    if not build_package():
+        return 1
+    if "--no-upload" not in argv:
+        prompt_upload_to_pypi(repo)
+    return 0
 
 
 if __name__ == "__main__":
-    test_build_process()
-    build_package()
-    prompt_upload_to_pypi()
+    sys.exit(main(sys.argv[1:]))

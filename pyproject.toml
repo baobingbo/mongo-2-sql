@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mongo-2-sql"
-version = "0.1.5"
+version = "0.1.7"
 description = "A library to convert MongoDB aggregation pipelines to SQL parser"
 readme = "README.md"
 license = {text = "MIT License"}
@@ -13,9 +13,9 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "typing-extensions>=4.0.0; python_version < '3.10'",
     "sqlparse>=0.5.5"
 ]
+
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -24,8 +24,17 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Database",
     "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.4",
+    "build>=1.0",
+    "twine>=5",
 ]
 
 [project.urls]
@@ -44,3 +53,9 @@ mongo2sql = "mongo_2_sql.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"] 
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+ignore = ["TRY004"]

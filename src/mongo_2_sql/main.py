@@ -8,13 +8,10 @@ Mongo to SQL - Command Line Interface
 import argparse
 import json
 import sys
-from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
-# 添加父目录到路径
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from .converter import convert_mongo_pipeline_to_sql, MongoToSQLConverter
+from .converter import MongoToSQLConverter, convert_mongo_pipeline_to_sql
+from .dialects import _DIALECT_REGISTRY
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -59,7 +56,7 @@ Examples:
         '-d', '--dialect',
         type=str,
         default='sqlite',
-        choices=['sqlite', 'postgresql', 'mysql'],
+        choices=sorted(_DIALECT_REGISTRY),
         help='SQL dialect (default: sqlite)'
     )
     
@@ -88,21 +85,21 @@ Examples:
     )
     
     parser.add_argument(
-        '--format',
-        action='store_true',
-        help='Format the output SQL'
-    )
-    
-    parser.add_argument(
         '-o', '--output',
         type=str,
         help='Output file path (default: stdout)'
     )
     
+    parser.add_argument(
+        '--strict',
+        action='store_true',
+        help='Exit with status 1 when the conversion produced warnings'
+    )
+    
     return parser.parse_args()
 
 
-def load_pipeline(args: argparse.Namespace) -> List[Dict[str, Any]]:
+def load_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
     """
     加载聚合管道。
     
@@ -145,31 +142,9 @@ def load_pipeline(args: argparse.Namespace) -> List[Dict[str, Any]]:
     raise ValueError("No pipeline provided. Use -f, -p, or pipe from stdin.")
 
 
-def format_sql(sql: str) -> str:
-    """
-    格式化 SQL 查询。
-    
-    Args:
-        sql: SQL 查询字符串
-        
-    Returns:
-        格式化后的 SQL
-    """
-    # 简单的格式化
-    lines = sql.split('\n')
-    formatted_lines = []
-    
-    for line in lines:
-        stripped = line.strip()
-        if stripped:
-            formatted_lines.append(stripped)
-    
-    return '\n'.join(formatted_lines)
-
-
 def print_result(
     sql: str,
-    metadata: Dict[str, Any],
+    metadata: dict[str, Any],
     args: argparse.Namespace
 ) -> None:
     """
@@ -182,10 +157,7 @@ def print_result(
     """
     output_lines = []
     
-    # SQL 查询
-    if args.format:
-        sql = format_sql(sql)
-    
+    # SQL 查询（converter 默认输出已格式化）
     output_lines.append(sql)
     
     # 元数据
@@ -204,11 +176,15 @@ def print_result(
     
     output = '\n'.join(output_lines)
     
+    # 警告始终写到 stderr（不污染 SQL 输出）
+    for warning in metadata.get('warnings', []):
+        print(f"Warning: {warning}", file=sys.stderr)
+    
     # 输出到文件或标准输出
     if args.output:
         with open(args.output, 'w', encoding='utf-8') as f:
-            f.write(output)
-        print(f"Output written to: {args.output}")
+            f.write(output + '\n')
+        print(f"Output written to: {args.output}", file=sys.stderr)
     else:
         print(output)
 
@@ -226,12 +202,16 @@ def list_supported_stages() -> None:
     stage_descriptions = {
         '$match': 'Filter documents (WHERE clause)',
         '$project': 'Reshape documents (SELECT clause)',
+        '$addFields': 'Add computed fields (SELECT expression)',
+        '$set': 'Alias of $addFields (SELECT expression)',
         '$group': 'Group documents (GROUP BY clause)',
         '$sort': 'Sort documents (ORDER BY clause)',
+        '$sortByCount': 'Group + sort by count (GROUP BY + ORDER BY)',
         '$limit': 'Limit results (LIMIT clause)',
         '$skip': 'Skip results (OFFSET clause)',
+        '$count': 'Count documents (COUNT(*))',
         '$lookup': 'Join with other collection (JOIN clause)',
-        '$unwind': 'Deconstruct arrays (UNNEST)',
+        '$unwind': 'Deconstruct arrays (CTE + JSON_EACH)',
     }
     
     for stage in sorted(stages):
@@ -261,7 +241,6 @@ def main() -> int:
     try:
         # 加载管道
         pipeline = load_pipeline(args)
-        print(pipeline)
         # 转换
         sql, metadata = convert_mongo_pipeline_to_sql(
             pipeline=pipeline,
@@ -273,6 +252,9 @@ def main() -> int:
         # 输出结果
         print_result(sql, metadata, args)
         
+        if args.strict and metadata.get('warnings'):
+            return 1
+        
         return 0
         
     except ValueError as e:
@@ -281,7 +263,7 @@ def main() -> int:
     except RuntimeError as e:
         print(f"Conversion Error: {e}", file=sys.stderr)
         return 1
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - CLI 最后防线：任何异常都转为退出码 1
         print(f"Unexpected Error: {e}", file=sys.stderr)
         import traceback
         traceback.print_exc()

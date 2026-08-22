@@ -4,7 +4,7 @@ Sort Stage Processor Module
 处理 MongoDB $sort 阶段，对应 SQL 的 ORDER BY 子句。
 """
 
-from typing import Any, Dict
+from typing import Any
 
 from ...core.stage_base import RenderContext, StageProcessor
 
@@ -38,13 +38,15 @@ class SortStage(StageProcessor):
         if not isinstance(stage_value, dict):
             raise ValueError("$sort stage value must be a document")
         
-        table_alias = context.from_alias or 't'
-        
         for field, sort_spec in stage_value.items():
+            if not isinstance(field, str) or not field:
+                raise ValueError("$sort field names must be non-empty strings")
+            if '.' in field:
+                raise ValueError(f"Dotted field path is not supported in $sort: {field!r}")
             direction = self._parse_sort_direction(sort_spec)
             
-            # 引用字段名
-            quoted_field = f'{table_alias}.{field}'
+            # 引用字段名（保留字/特殊字符自动加引号）
+            quoted_field = context.quote_field(field)
             
             # 添加到 ORDER BY
             context.add_order_by_column(quoted_field, direction)
@@ -59,21 +61,28 @@ class SortStage(StageProcessor):
         Returns:
             排序方向字符串（'ASC' 或 'DESC'）
         """
-        if isinstance(sort_spec, (int, float)):
-            # 1 表示升序，-1 表示降序
-            return 'ASC' if sort_spec >= 0 else 'DESC'
-        
+        # 注意：Python 中 bool 是 int 的子类，必须先判断
         if isinstance(sort_spec, bool):
-            return 'ASC' if sort_spec else 'DESC'
+            raise ValueError("$sort value must be 1, -1, 'asc' or 'desc'")
         
-        if isinstance(sort_spec, dict):
-            # 处理 $meta 等特殊排序
-            if '$meta' in sort_spec:
-                # 元数据排序，默认降序
+        if isinstance(sort_spec, str):
+            # 宽容接受 'asc'/'desc' 字符串
+            s = sort_spec.lower()
+            if s in ('asc', 'ascending'):
+                return 'ASC'
+            if s in ('desc', 'descending'):
                 return 'DESC'
+            raise ValueError(f"Unsupported $sort string value: {sort_spec!r}")
         
-        # 默认升序
-        return 'ASC'
+        if isinstance(sort_spec, (int, float)):
+            if sort_spec == 0:
+                raise ValueError("$sort value cannot be 0")
+            return 'ASC' if sort_spec > 0 else 'DESC'
+        
+        if isinstance(sort_spec, dict) and '$meta' in sort_spec:
+            raise ValueError("$meta sort is not supported (no SQL equivalent for textScore)")
+        
+        raise ValueError(f"Unsupported $sort value: {sort_spec!r}")
     
     def validate(self, stage_value: Any) -> bool:
         """
@@ -98,15 +107,13 @@ class SortStage(StageProcessor):
             
             # 排序规范可以是：
             # - 1 / -1（升序/降序）
-            # - true / false
-            # - { $meta: "textScore" }
-            if isinstance(sort_spec, (int, float, bool)):
+            # - 'asc' / 'desc'
+            if isinstance(sort_spec, bool):
+                return False
+            if isinstance(sort_spec, (int, float)):
                 continue
-            elif isinstance(sort_spec, dict):
-                if '$meta' in sort_spec:
-                    continue
-                return False
-            else:
-                return False
+            if isinstance(sort_spec, str) and sort_spec.lower() in ('asc', 'desc'):
+                continue
+            return False
         
         return True

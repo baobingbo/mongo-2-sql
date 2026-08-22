@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT CASE WHEN je.key IS NULL THEN t.tags ELSE je.value END AS tags, t.* FROM users AS t CROSS JOIN JSON_EACH(CASE WHEN t.tags IS NULL OR NOT JSON_VALID(t.tags) THEN NULL ELSE t.tags END) AS je) SELECT * FROM cte_1 AS t

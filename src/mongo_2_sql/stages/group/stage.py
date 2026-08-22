@@ -4,9 +4,10 @@ Group Stage Processor Module
 处理 MongoDB $group 阶段，对应 SQL 的 GROUP BY 子句。
 """
 
-from typing import Any, Dict
+from typing import Any
 
 from ...core.cte_stage_base import CTEStageProcessor
+from ...core.query_block import QueryBlock
 from ...core.stage_base import RenderContext
 from .expr import GroupExpressionParser
 
@@ -73,36 +74,29 @@ class GroupStage(CTEStageProcessor):
         """
         # 设置聚合标志
         context.has_aggregation = True
-        
+
         # 解析分组表达式
         group_by_columns, select_columns, having_conditions = GroupExpressionParser.parse(
             stage_value, context
         )
-        
-        # 构建 CTE 的 SELECT 子句
-        cte_select = "SELECT " + ", ".join(select_columns)
-        cte_from = f"FROM {original_from_table}"
-        if original_from_alias:
-            cte_from += f" AS {original_from_alias}"
-        
-        cte_sql = f"{cte_select}\n{cte_from}"
-        
-        # 添加 WHERE 条件（如果有）
-        if context.where_conditions:
-            where_clause = "WHERE " + " AND ".join(["1=1\n"] + context.where_conditions)
-            cte_sql += f"\n\t{where_clause}"
-        
-        # 添加 GROUP BY 子句
-        if group_by_columns:
-            group_clause = "GROUP BY\n\t" + ", ".join(group_by_columns)
-            cte_sql += f"\n\t{group_clause}"
-        
-        # 添加 HAVING 条件（如果有）
-        if having_conditions:
-            having_clause = "HAVING\n\t" + " AND ".join(having_conditions)
-            cte_sql += f"\n\t{having_clause}"
-        
-        return cte_sql
+
+        # 统一由 QueryBlock 拼装（FROM 覆盖为原始表名，JOIN/WHERE 随查询固化）
+        return QueryBlock(
+            select_columns=select_columns,
+            from_table=original_from_table,
+            from_alias=original_from_alias,
+            joins=list(context.joins),
+            where_conditions=list(context.where_conditions),
+            group_by_columns=group_by_columns,
+            having_conditions=having_conditions,
+            # 聚合块（含 _id:null 全局聚合，此时 group_by 为空）：
+            # 上游位置语义（$sort/$limit/$skip）必须在聚合前作用于 CTE 内层行
+            is_aggregation=True,
+            order_by_columns=list(context.order_by_columns),
+            limit_value=context.limit_value,
+            offset_value=context.offset_value,
+            dialect=context.dialect,
+        ).render()
     
     def validate(self, stage_value: Any) -> bool:
         """

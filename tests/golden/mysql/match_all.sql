@@ -1,0 +1,1 @@
+SELECT * FROM users AS t WHERE 1=1 AND (JSON_CONTAINS(t.tags, CAST(QUOTE('a') AS JSON)))

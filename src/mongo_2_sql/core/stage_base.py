@@ -5,10 +5,13 @@ Stage Base Module
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
+from typing import Any
 
+from ..dialects.base import SQLDialect
+from ..dialects.sqlite import SQLiteDialect
 from .cte_manager import CTEManager
+from .query_block import QueryBlock
 
 
 @dataclass
@@ -26,41 +29,43 @@ class RenderContext:
     
     # CTE 管理器
     cte_manager: CTEManager = field(default_factory=CTEManager)
-    
-    # CTE (Common Table Expressions) - 保持向后兼容
-    ctes: List[Dict[str, Any]] = field(default_factory=list)
-    cte_counter: int = 0
-    
+
     # SELECT 子句
-    select_columns: List[str] = field(default_factory=list)
+    select_columns: list[str] = field(default_factory=list)
     select_distinct: bool = False
     
     # FROM 子句
     from_table: str = ""
     from_alias: str = ""
-    joins: List[Dict[str, Any]] = field(default_factory=list)
+    joins: list[dict[str, Any]] = field(default_factory=list)
     
     # WHERE 子句
-    where_conditions: List[str] = field(default_factory=list)
+    where_conditions: list[str] = field(default_factory=list)
     
     # GROUP BY 子句
-    group_by_columns: List[str] = field(default_factory=list)
+    group_by_columns: list[str] = field(default_factory=list)
     
     # HAVING 子句
-    having_conditions: List[str] = field(default_factory=list)
+    having_conditions: list[str] = field(default_factory=list)
     
     # ORDER BY 子句
-    order_by_columns: List[Tuple[str, str]] = field(default_factory=list)  # (column, direction)
+    order_by_columns: list[tuple[str, str]] = field(default_factory=list)  # (column, direction)
     
     # LIMIT 子句
-    limit_value: Optional[int] = None
-    offset_value: Optional[int] = None
+    limit_value: int | None = None
+    offset_value: int | None = None
     
     # 展开信息（用于 unwind）
-    unwind_info: List[Dict[str, Any]] = field(default_factory=list)
+    unwind_info: list[dict[str, Any]] = field(default_factory=list)
     
     # 聚合标志
     has_aggregation: bool = False
+
+    # 方言：控制 SQL 函数差异（concat / trim / substr / date / type_check 等）
+    dialect: SQLDialect = field(default_factory=SQLiteDialect)
+
+    # 方言相关警告（如某操作符在当前方言下尚未支持，回退 SQLite 语法时记录）
+    warnings: list[str] = field(default_factory=list)
     
     def generate_cte_name(self) -> str:
         """
@@ -71,17 +76,7 @@ class RenderContext:
         """
         return self.cte_manager.generate_name()
     
-    def add_cte(self, name: str, sql: str) -> None:
-        """
-        添加 CTE。
-        
-        Args:
-            name: CTE 名称
-            sql: CTE 的 SQL 查询
-        """
-        self.ctes.append({'name': name, 'sql': sql})
-    
-    def add_select_column(self, column: str, alias: Optional[str] = None) -> None:
+    def add_select_column(self, column: str, alias: str | None = None) -> None:
         """
         添加 SELECT 列。
         
@@ -97,7 +92,7 @@ class RenderContext:
     def add_join(self, join_type: str, table: str, alias: str, condition: str) -> None:
         """
         添加 JOIN 子句。
-        
+
         Args:
             join_type: JOIN 类型（LEFT, INNER, etc.）
             table: 表名
@@ -110,7 +105,7 @@ class RenderContext:
             'alias': alias,
             'condition': condition
         })
-    
+
     def add_where_condition(self, condition: str) -> None:
         """
         添加 WHERE 条件。
@@ -154,110 +149,82 @@ class RenderContext:
     
     def set_limit(self, limit: int) -> None:
         """
-        设置 LIMIT 值。
+        设置 LIMIT 值。多个 $limit 生效值为最小值（与 MongoDB 语义一致）。
         
         Args:
             limit: 限制数量
         """
-        self.limit_value = limit
+        if self.limit_value is None:
+            self.limit_value = limit
+        else:
+            self.limit_value = min(self.limit_value, limit)
     
     def set_offset(self, offset: int) -> None:
         """
-        设置 OFFSET 值。
+        设置 OFFSET 值。多个 $skip 累加（与 MongoDB 语义一致）。
         
         Args:
             offset: 偏移量
         """
-        self.offset_value = offset
+        self.offset_value = (self.offset_value or 0) + offset
+
+    def add_warning(self, message: str) -> None:
+        """
+        记录一条转换警告（如当前方言暂不支持某操作符）。
+
+        Args:
+            message: 警告内容
+        """
+        self.warnings.append(message)
     
     def quote_identifier(self, identifier: str) -> str:
         """
-        引用标识符。
+        按当前方言引用标识符（安全标识符保持裸写，保留字/特殊字符加引号）。
         
         Args:
-            identifier: 标识符
+            identifier: 标识符（可带表前缀，如 t.name）
             
         Returns:
             引用的标识符
         """
-        # 处理带表前缀的标识符
-        if '.' in identifier:
-            parts = identifier.split('.')
-            return '.'.join(f'{part}' for part in parts)
-        return f'{identifier}'
+        return self.dialect.quote_ident_smart(identifier)
+    
+    def quote_field(self, field: str) -> str:
+        """
+        引用当前 FROM 别名下的字段（如 name -> t.name，必要时加引号）。
+        
+        Args:
+            field: 字段名（不含别名）
+            
+        Returns:
+            带别名且安全引用的字段表达式
+        """
+        alias = self.from_alias or 't'
+        return self.dialect.quote_ident_smart(f'{alias}.{field}')
     
     def to_sql(self) -> str:
         """
         将上下文转换为完整的 SQL 查询。
         
+        查询体（SELECT/FROM/JOIN/WHERE/GROUP BY/...）统一由 QueryBlock 拼装，
+        CTE 前缀由 cte_manager 提供。
+        
         Returns:
             SQL 查询字符串
         """
-        parts = []
+        parts: list[str] = []
         
         # CTE - 使用新的 CTE 管理器
         with_clause = self.cte_manager.build_with_clause()
         if with_clause:
             parts.append(with_clause)
         
-        # SELECT
-        select_clause = "SELECT"
-        if self.select_distinct:
-            select_clause += " DISTINCT"
+        # 查询体统一由 QueryBlock 拼装
+        query = QueryBlock.from_context(self).render()
+        if query:
+            parts.append(query)
         
-        if self.select_columns:
-            select_clause += f"\n {',\n    '.join(dict.fromkeys(self.select_columns))}"
-        else:
-            select_clause += " *"
-        parts.append(select_clause)
-        
-        # FROM
-        if self.from_table:
-            from_clause = f'FROM {self.from_table}'
-            if self.from_alias:
-                from_clause += f' AS {self.from_alias}'
-            parts.append(from_clause)
-        
-        # JOINs
-        for join in self.joins:
-            join_clause = f"{join['type']} JOIN {join['table']}"
-            if join['alias']:
-                join_clause += f' AS {join["alias"]}'
-            join_clause += f" ON {join['condition']}"
-            parts.append(join_clause)
-        
-        # WHERE
-        if self.where_conditions:
-            # 统一添加 1=1 作为第一个条件
-            all_conditions = ["1=1\n"] + self.where_conditions
-            where_clause = "WHERE " + " AND ".join(dict.fromkeys(all_conditions))
-            parts.append(where_clause)
-        
-        # GROUP BY
-        if self.group_by_columns:
-            group_clause = f"GROUP BY {', \n'.join(dict.fromkeys(self.group_by_columns))}"
-            parts.append(group_clause)
-        
-        # HAVING
-        if self.having_conditions:
-            having_clause = "HAVING " + " AND \n".join(dict.fromkeys(self.having_conditions))
-            parts.append(having_clause)
-        
-        # ORDER BY
-        if self.order_by_columns:
-            order_parts = [f'{col} {dir}' for col, dir in self.order_by_columns]
-            order_clause = f"ORDER BY {', \n'.join(dict.fromkeys(order_parts))}"
-            parts.append(order_clause)
-        
-        # LIMIT
-        if self.limit_value is not None:
-            parts.append(f"LIMIT {self.limit_value}")
-        
-        # OFFSET
-        if self.offset_value is not None:
-            parts.append(f"OFFSET {self.offset_value}")
-        
-        return "\n".join(dict.fromkeys(parts))
+        return "\n".join(parts)
 
 
 class StageProcessor(ABC):
@@ -285,7 +252,6 @@ class StageProcessor(ABC):
             stage_value: 阶段的值
             context: 渲染上下文
         """
-        pass
     
     @abstractmethod
     def validate(self, stage_value: Any) -> bool:
@@ -298,7 +264,6 @@ class StageProcessor(ABC):
         Returns:
             是否有效
         """
-        pass
     
     def get_stage_name(self) -> str:
         """

@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT EXTRACT(YEAR FROM t.order_date) AS y, EXTRACT(MONTH FROM t.order_date) AS m, EXTRACT(DAY FROM t.order_date) AS d, EXTRACT(HOUR FROM t.order_date) AS h, EXTRACT(MINUTE FROM t.order_date) AS mi, EXTRACT(SECOND FROM t.order_date) AS s FROM orders AS t) SELECT * FROM cte_1 AS t

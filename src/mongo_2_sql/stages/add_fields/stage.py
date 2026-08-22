@@ -4,9 +4,10 @@ Add Fields Stage Processor Module
 处理 MongoDB $addFields 阶段，对应 SQL 的计算字段。
 """
 
-from typing import Any, Dict
+from typing import Any
 
 from ...core.cte_stage_base import CTEStageProcessor
+from ...core.query_block import QueryBlock
 from ...core.stage_base import RenderContext
 
 
@@ -25,7 +26,7 @@ class AddFieldsStage(CTEStageProcessor):
              
         MongoDB: { $addFields: { fullName: { $concat: ["$firstName", " ", "$lastName"] } } }
         SQL: WITH cte_1 AS (
-                 SELECT *, CONCAT(firstName, ' ', lastName) AS fullName FROM products AS t
+                 SELECT *, (firstName || ' ' || lastName) AS fullName FROM products AS t
              )
              SELECT * FROM cte_1
     """
@@ -62,7 +63,7 @@ class AddFieldsStage(CTEStageProcessor):
         # $addFields 总是需要使用 CTE，因为它会添加新字段
         return True
     
-    def build_cte_sql(self, stage_value: Dict[str, Any], context: RenderContext,
+    def build_cte_sql(self, stage_value: dict[str, Any], context: RenderContext,
                      original_from_table: str, original_from_alias: str) -> str:
         """
         构建 $addFields CTE 的 SQL 内容。
@@ -80,31 +81,21 @@ class AddFieldsStage(CTEStageProcessor):
         
         # 解析添加的字段表达式
         columns = AddFieldsExpressionParser.parse(stage_value, context)
-        
-        # 构建 CTE 的 SELECT 子句
-        select_parts = []
-        
-        # 添加所有现有字段（使用 *）
-        select_parts.append("*")
-        
-        # 添加新计算的字段
-        for column in columns:
-            select_parts.append(column)
-        
-        # 构建 CTE SQL
-        cte_select = "SELECT " + ", ".join(select_parts)
-        cte_from = f"FROM {original_from_table}"
-        if original_from_alias:
-            cte_from += f" AS {original_from_alias}"
-        
-        cte_sql = f"{cte_select}\n{cte_from}"
-        
-        # 添加 WHERE 条件（如果有）
-        if context.where_conditions:
-            where_clause = "WHERE " + " AND ".join(["1=1\n"] + context.where_conditions)
-            cte_sql += f"\n{where_clause}"
-        
-        return cte_sql
+
+        # 统一由 QueryBlock 拼装：新计算字段在前（同名字段 $addFields 覆盖旧值，
+        # SQLite 重名列以 SELECT 列表中第一个为准），其余字段随 * 带出
+        return QueryBlock(
+            select_columns=[*columns, "*"],
+            from_table=original_from_table,
+            from_alias=original_from_alias,
+            joins=list(context.joins),
+            where_conditions=list(context.where_conditions),
+            # 上游位置语义随 CTE 固化
+            order_by_columns=list(context.order_by_columns),
+            limit_value=context.limit_value,
+            offset_value=context.offset_value,
+            dialect=context.dialect,
+        ).render()
     
     def validate(self, stage_value: Any) -> bool:
         """
@@ -135,3 +126,21 @@ class AddFieldsStage(CTEStageProcessor):
                 return False
         
         return True
+
+
+class SetStage(AddFieldsStage):
+    """
+    Set 阶段处理器。
+
+    MongoDB 4.2+ 的 $set 是 $addFields 的别名，语义完全一致，
+    此处仅覆盖阶段名以便日志与错误信息准确。
+
+    示例:
+        MongoDB: { $set: { total: { $add: ["$price", "$tax"] } } }
+        SQL: WITH cte_1 AS (SELECT *, (t.price + t.tax) AS total FROM products AS t)
+             SELECT * FROM cte_1 AS t
+    """
+
+    def __init__(self):
+        """初始化 Set 阶段处理器。"""
+        CTEStageProcessor.__init__(self, '$set')

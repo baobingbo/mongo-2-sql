@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT t.category AS _id, jsonb_agg(t.name) AS names, jsonb_agg(DISTINCT t.score) AS uniq_scores FROM (SELECT * FROM users AS t ORDER BY t.name ASC) AS t GROUP BY t.category) SELECT * FROM cte_1 AS t ORDER BY t._id ASC

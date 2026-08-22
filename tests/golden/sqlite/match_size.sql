@@ -1,0 +1,1 @@
+SELECT * FROM users AS t WHERE 1=1 AND JSON_ARRAY_LENGTH(t.tags) = 2

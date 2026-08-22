@@ -1,0 +1,1 @@
+SELECT * FROM users AS t LIMIT -1 OFFSET 4

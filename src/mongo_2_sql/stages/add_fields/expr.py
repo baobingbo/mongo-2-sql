@@ -4,17 +4,9 @@ Add Fields Expression Parser Module
 解析 MongoDB $addFields 阶段的表达式。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from ...core.expr_parser_base import BaseExpressionParser
-from ...core.expr_base import (
-    BaseExpression,
-    BinaryOperation,
-    FieldReference,
-    FunctionCall,
-    LiteralValue,
-)
-from ...core.expr_registry import ExpressionRegistry
 from ...core.stage_base import RenderContext
 
 
@@ -27,7 +19,7 @@ class AddFieldsExpressionParser(BaseExpressionParser):
     """
     
     @classmethod
-    def parse(cls, add_fields_spec: Dict[str, Any], context: RenderContext) -> List[str]:
+    def parse(cls, add_fields_spec: dict[str, Any], context: RenderContext) -> list[str]:
         """
         解析 $addFields 规范并生成 SQL SELECT 列。
         
@@ -41,6 +33,8 @@ class AddFieldsExpressionParser(BaseExpressionParser):
         columns = []
         
         for field_name, field_value in add_fields_spec.items():
+            if field_name == '_id':
+                raise ValueError("$addFields cannot modify the _id field")
             if isinstance(field_value, dict):
                 # 表达式：{"field": {"$add": ["$price", "$tax"]}}
                 column = cls._parse_expression_projection(field_name, field_value, context)
@@ -60,7 +54,7 @@ class AddFieldsExpressionParser(BaseExpressionParser):
         return columns
     
     @classmethod
-    def _parse_expression_projection(cls, alias: str, expr: Dict[str, Any], context: RenderContext) -> Optional[str]:
+    def _parse_expression_projection(cls, alias: str, expr: dict[str, Any], context: RenderContext) -> str | None:
         """
         解析表达式投影。
         
@@ -73,26 +67,23 @@ class AddFieldsExpressionParser(BaseExpressionParser):
             SQL 列表达式，或 None
         """
         if not expr:
-            return None
+            raise ValueError(f"Empty expression for field '{alias}'")
         
         # 获取操作符
         operators = list(expr.keys())
-        if len(operators) != 1:
-            return None
+        if len(operators) == 1 and isinstance(operators[0], str) and operators[0].startswith('$'):
+            # 表达式：{"field": {"$add": ["$price", "$tax"]}}
+            op = operators[0]
+            sql_expr = cls._parse_expression_value(op, expr[op], context)
+        else:
+            # 多键 / 非 $ 键文档：作为 JSON 文档字面量
+            sql_expr = cls._value_to_sql(expr, context.dialect)
         
-        op = operators[0]
-        value = expr[op]
-        
-        # 解析表达式
-        sql_expr = cls._parse_expression_value(op, value, context)
-        
-        if sql_expr:
-            return f"{sql_expr} AS {alias}"
-        
-        return None
+        safe_alias = context.dialect.quote_ident_smart(alias)
+        return f"{sql_expr} AS {safe_alias}"
     
     @classmethod
-    def _parse_field_rename(cls, alias: str, field_ref: str, context: RenderContext) -> Optional[str]:
+    def _parse_field_rename(cls, alias: str, field_ref: str, context: RenderContext) -> str | None:
         """
         解析字段重命名投影。
         
@@ -105,17 +96,17 @@ class AddFieldsExpressionParser(BaseExpressionParser):
             SQL 列表达式，或 None
         """
         if not field_ref.startswith('$'):
-            return None
-            
+            raise ValueError(f"Field reference value must start with $, got: {field_ref!r}")
+        
         # 提取字段名
         field_name = field_ref[1:]  # 移除开头的 $
+        safe_alias = context.dialect.quote_ident_smart(alias)
         
         # 添加表前缀
-        table_alias = context.from_alias or 't'
-        return f"{table_alias}.{field_name} AS {alias}"
+        return f"{context.quote_field(field_name)} AS {safe_alias}"
     
     @classmethod
-    def _parse_literal_value(cls, alias: str, value: Any, context: RenderContext) -> Optional[str]:
+    def _parse_literal_value(cls, alias: str, value: Any, context: RenderContext) -> str | None:
         """
         解析字面量值投影。
         
@@ -127,72 +118,12 @@ class AddFieldsExpressionParser(BaseExpressionParser):
         Returns:
             SQL 列表达式，或 None
         """
-        sql_literal = cls._value_to_sql(value)
-        return f"{sql_literal} AS {alias}"
+        sql_literal = cls._value_to_sql(value, context.dialect)
+        safe_alias = context.dialect.quote_ident_smart(alias)
+        return f"{sql_literal} AS {safe_alias}"
     
     @classmethod
-    def _parse_arithmetic_operator(cls, operator: str, value: Any, context: RenderContext) -> Optional[str]:
-        """解析算术操作符，返回布尔表达式"""
-        op_map = {
-            '$add': '+',
-            '$subtract': '-',
-            '$multiply': '*',
-            '$divide': '/',
-            '$mod': '%',
-        }
-        
-        sql_op = op_map.get(operator)
-        if sql_op is None:
-            return None
-        
-        if not isinstance(value, list) or len(value) < 2:
-            return None
-        
-        operands = []
-        for item in value:
-            if isinstance(item, str) and item.startswith('$'):
-                field = item[1:]
-                table_alias = context.from_alias or 't'
-                operands.append(f'{table_alias}.{field}')
-            else:
-                operands.append(cls._value_to_sql(item))
-        
-        return f"({f' {sql_op} '.join(operands)})"
-    
-    @classmethod 
-    def _parse_comparison_operator(cls, operator: str, value: Any, context: RenderContext) -> Optional[str]:
-        """解析比较操作符，返回布尔表达式"""
-        if not isinstance(value, list) or len(value) != 2:
-            return None
-            
-        op_map = {
-            '$eq': '=',
-            '$ne': '!=',
-            '$gt': '>',
-            '$gte': '>=',
-            '$lt': '<',
-            '$lte': '<=',
-        }
-        
-        sql_op = op_map.get(operator)
-        if sql_op is None:
-            return None
-        
-        def parse_operand(operand):
-            if isinstance(operand, str) and operand.startswith('$'):
-                field = operand[1:]
-                table_alias = context.from_alias or 't'
-                return f'{table_alias}.{field}'
-            else:
-                return cls._value_to_sql(operand)
-        
-        left = parse_operand(value[0])
-        right = parse_operand(value[1])
-        
-        return f"({left} {sql_op} {right})"
-    
-    @classmethod
-    def _parse_expression_value(cls, operator: str, value: Any, context: RenderContext) -> Optional[str]:
+    def _parse_expression_value(cls, operator: str, value: Any, context: RenderContext) -> str | None:
         """
         解析表达式值。
         
@@ -204,17 +135,9 @@ class AddFieldsExpressionParser(BaseExpressionParser):
         Returns:
             SQL 表达式，或 None
         """
-        # 字面量
-        if operator == '$literal':
-            return cls._value_to_sql(value)
-        
-        # 算术操作符 - 使用专门的处理逻辑
-        if operator in cls.ARITHMETIC_OPERATORS:
-            return cls._parse_arithmetic_operator(operator, value, context)
-        
-        # 比较操作符 - 使用专门的处理逻辑  
-        if operator in cls.COMPARISON_OPERATORS:
-            return cls._parse_comparison_operator(operator, value, context)
-        
-        return None
+        # 所有表达式操作符统一复用 ProjectExpressionParser 的实现：
+        # 未知操作符会抛出 ValueError（不再静默丢弃字段），
+        # 算术/比较/字符串/日期/条件/数组/聚合算子全部走同一入口。
+        from ...stages.project.expr import ProjectExpressionParser
+        return ProjectExpressionParser._parse_expression_value(operator, value, context)
     

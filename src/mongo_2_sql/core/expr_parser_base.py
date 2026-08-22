@@ -5,15 +5,12 @@ Base Expression Parser Module
 各stage的expr模块可以继承这个基类来减少代码重复。
 """
 
-from typing import Any, Dict, List, Optional, Set
+import json
+import math
+from typing import Any
 
-from ..core.expr_base import (
-    BaseExpression,
-    BinaryOperation,
-    FieldReference,
-    FunctionCall,
-    LiteralValue,
-)
+from ..dialects.base import SQLDialect
+from ..dialects.sqlite import SQLiteDialect
 from .stage_base import RenderContext
 
 
@@ -31,328 +28,138 @@ class BaseExpressionParser:
     # ==================== 通用操作符集合 ====================
     
     # 比较操作符 - 所有stage都可能使用
-    COMPARISON_OPERATORS: Set[str] = {
+    COMPARISON_OPERATORS: frozenset[str] = frozenset({
         '$eq', '$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin'
-    }
+    })
     
     # 逻辑操作符
-    LOGICAL_OPERATORS: Set[str] = {
+    LOGICAL_OPERATORS: frozenset[str] = frozenset({
         '$and', '$or', '$nor', '$not'
-    }
+    })
     
     # 算术操作符
-    ARITHMETIC_OPERATORS: Set[str] = {
+    ARITHMETIC_OPERATORS: frozenset[str] = frozenset({
         '$add', '$subtract', '$multiply', '$divide', '$mod'
-    }
+    })
     
     # 字符串操作符
-    STRING_OPERATORS: Set[str] = {
-        '$concat', '$substr', '$toLower', '$toUpper', '$trim'
-    }
+    STRING_OPERATORS: frozenset[str] = frozenset({
+        '$concat', '$substr', '$substrBytes', '$substrCP',
+        '$toLower', '$toUpper', '$trim', '$ltrim', '$rtrim',
+        '$strLenCP', '$strLenBytes', '$toString'
+    })
     
     # 日期操作符
-    DATE_OPERATORS: Set[str] = {
+    DATE_OPERATORS: frozenset[str] = frozenset({
         '$year', '$month', '$dayOfMonth', '$hour', '$minute', '$second', '$dateToString'
-    }
+    })
     
     # 条件操作符
-    CONDITIONAL_OPERATORS: Set[str] = {
+    CONDITIONAL_OPERATORS: frozenset[str] = frozenset({
         '$cond', '$ifNull', '$switch'
-    }
+    })
     
     # 数组操作符
-    ARRAY_OPERATORS: Set[str] = {
-        '$size', '$slice', '$arrayElemAt'
-    }
+    ARRAY_OPERATORS: frozenset[str] = frozenset({
+        '$size', '$slice', '$arrayElemAt', '$isArray', '$concatArrays'
+    })
     
     # 累加器操作符（主要用于group）
-    ACCUMULATORS: Set[str] = {
+    ACCUMULATORS: frozenset[str] = frozenset({
         '$sum', '$avg', '$min', '$max', '$count',
         '$first', '$last', '$push', '$addToSet',
         '$stdDevPop', '$stdDevSamp'
-    }
+    })
     
     # 字面量操作符
     LITERAL_OPERATOR: str = '$literal'
 
+    @classmethod
+    def is_known_operator(cls, operator: str) -> bool:
+        """
+        判断给定 key 是否为已知的 MongoDB 表达式操作符。
+
+        用于区分「操作符表达式」与「字段引用」两种语义。例如
+        ``{"low": {"$toLower": "$name"}}`` 中 ``$toLower`` 是操作符，
+        而 ``{"alias": "$field"}`` 中的值才是字段引用。
+
+        Args:
+            operator: 待判定的 key（通常以 $ 开头）
+
+        Returns:
+            True 表示是已知操作符，False 表示应按字段引用处理
+        """
+        if not isinstance(operator, str):
+            return False
+
+        return (
+            operator == cls.LITERAL_OPERATOR
+            or operator in cls.COMPARISON_OPERATORS
+            or operator in cls.LOGICAL_OPERATORS
+            or operator in cls.ARITHMETIC_OPERATORS
+            or operator in cls.STRING_OPERATORS
+            or operator in cls.DATE_OPERATORS
+            or operator in cls.CONDITIONAL_OPERATORS
+            or operator in cls.ARRAY_OPERATORS
+            or operator in cls.ACCUMULATORS
+        )
+
+    @staticmethod
+    def dialect_json(context: RenderContext, method: str, args: tuple, fallback: str) -> str:
+        """
+        调用方言的 JSON/数组相关方法，若当前方言不支持则回退 SQLite 语法并产生警告。
+
+        用于在解析阶段优雅处理「当前方言尚未实现 JSON/数组算子」的情况：
+        不中断转换，但明确告知用户输出仍是 SQLite 风格（需后续补齐）。
+
+        Args:
+            context: 渲染上下文（持有 dialect 与 warnings）
+            method: 方言方法名（如 ``'json_each'`` / ``'json_array_length'``）
+            args: 传入方言方法的参数元组
+            fallback: 方言不支持时使用的 SQLite 风格 SQL 片段
+
+        Returns:
+            方言方法返回值，或 fallback
+        """
+        try:
+            return getattr(context.dialect, method)(*args)
+        except NotImplementedError:
+            context.add_warning(
+                f"JSON/array operator not yet supported for dialect "
+                f"'{context.dialect.name}'; emitted SQLite-style SQL"
+            )
+            return fallback
+
     # ==================== 通用方法 ====================
 
     @classmethod
-    def _value_to_sql(cls, value: Any) -> str:
+    def _value_to_sql(cls, value: Any, dialect: SQLDialect | None = None) -> str:
         """
-        将值转换为SQL字面量。
-        
+        将值转换为 SQL 字面量（按方言转义，杜绝引号注入）。
+
         Args:
             value: 值
-            
+            dialect: 目标方言（缺省 SQLite）；字符串/JSON 字面量的转义规则随方言变化
+
         Returns:
-            SQL表示
+            SQL 表示
+
+        Raises:
+            ValueError: inf/nan 或无法安全转为 SQL 字面量的类型
         """
         if value is None:
             return 'NULL'
-        elif isinstance(value, bool):
+        if isinstance(value, bool):
             return 'TRUE' if value else 'FALSE'
-        elif isinstance(value, (int, float)):
+        if isinstance(value, (int, float)):
+            if isinstance(value, float) and (math.isinf(value) or math.isnan(value)):
+                raise ValueError(f"Cannot convert {value!r} to a SQL literal")
             return str(value)
-        elif isinstance(value, str):
-            # 转义单引号
-            escaped = value.replace("'", "''")
-            return f"'{escaped}'"
-        elif isinstance(value, dict):
-            # 字典作为JSON对象
-            import json
-            json_str = json.dumps(value)
-            return f"'{json_str}'"
-        elif isinstance(value, list):
-            # 列表作为JSON数组
-            import json
-            json_str = json.dumps(value)
-            return f"'{json_str}'"
-        else:
-            return str(value)
+        d = dialect or SQLiteDialect()
+        if isinstance(value, str):
+            return d.quote_string(value)
+        if isinstance(value, (dict, list)):
+            # 字典/列表作为 JSON 文档存储；JSON 文本整体再过一遍方言字符串转义
+            return d.quote_string(json.dumps(value, ensure_ascii=False))
+        raise ValueError(f"Unsupported literal type for SQL conversion: {type(value).__name__}")
 
-    @classmethod
-    def _is_operator(cls, expr: str) -> bool:
-        """
-        检查表达式是否是操作符。
-        
-        Args:
-            expr: 表达式字符串
-            
-        Returns:
-            是否是操作符
-        """
-        # 检查是否是已知的操作符
-        all_operators = (
-            cls.COMPARISON_OPERATORS |
-            cls.LOGICAL_OPERATORS |
-            cls.ARITHMETIC_OPERATORS |
-            cls.STRING_OPERATORS |
-            cls.CONDITIONAL_OPERATORS |
-            cls.ARRAY_OPERATORS |
-            cls.ACCUMULATORS
-        )
-        
-        if expr in all_operators:
-            return True
-        
-        # 检查是否以$开头（可能是自定义操作符）
-        return expr.startswith('$')
-
-    @classmethod
-    def _parse_field_reference(
-        cls, 
-        field: str, 
-        context: RenderContext,
-        is_post_aggregation: bool = False
-    ) -> str:
-        """
-        解析字段引用。
-        
-        Args:
-            field: 字段名
-            context: 渲染上下文
-            is_post_aggregation: 是否在聚合后
-            
-        Returns:
-            SQL字段表达式
-        """
-        if field.startswith('$'):
-            field = field[1:]
-        
-        # 移除引号
-        field = field.strip('"')
-        
-        if is_post_aggregation:
-            # 聚合后直接使用字段名
-            return field
-        else:
-            # 添加表前缀
-            table_alias = context.from_alias or 't'
-            return f'{table_alias}.{field}'
-
-    @classmethod
-    def _parse_comparison_operator(
-        cls, 
-        operator: str, 
-        value: Any, 
-        context: RenderContext
-    ) -> Optional[str]:
-        """
-        解析比较操作符。
-        
-        Args:
-            operator: 操作符
-            value: 比较值
-            context: 渲染上下文
-            
-        Returns:
-            SQL比较表达式
-        """
-        op_map = {
-            '$eq': '=',
-            '$ne': '!=',
-            '$gt': '>',
-            '$gte': '>=',
-            '$lt': '<',
-            '$lte': '<=',
-        }
-        
-        sql_op = op_map.get(operator)
-        if sql_op is None:
-            return None
-        
-        right_operand = cls._value_to_sql(value)
-        
-        # 解析左操作数（通常是字段）
-        left_expr = None
-        if isinstance(value, dict):
-            # 如果value是字典，可能包含字段引用
-            for key in value.keys():
-                if key.startswith('$') and not key.startswith('$'):
-                    # 这种情况比较少见
-                    pass
-        
-        return f"({left_expr} {sql_op} {right_operand})" if left_expr else f"({sql_op} {right_operand})"
-
-    @classmethod
-    def _parse_arithmetic_operator(
-        cls, 
-        operator: str, 
-        value: Any, 
-        context: RenderContext
-    ) -> Optional[str]:
-        """
-        解析算术操作符。
-        
-        Args:
-            operator: 操作符
-            value: 操作数
-            context: 渲染上下文
-            
-        Returns:
-            SQL算术表达式
-        """
-        op_map = {
-            '$add': '+',
-            '$subtract': '-',
-            '$multiply': '*',
-            '$divide': '/',
-            '$mod': '%',
-        }
-        
-        sql_op = op_map.get(operator)
-        if sql_op is None:
-            return None
-        
-        if not isinstance(value, list) or len(value) < 2:
-            return None
-        
-        operands = []
-        for item in value:
-            if isinstance(item, str) and item.startswith('$'):
-                operands.append(cls._parse_field_reference(item, context))
-            else:
-                operands.append(cls._value_to_sql(item))
-        
-        return f"({' ' + sql_op + ' '.join(operands)})"
-
-    @classmethod
-    def _parse_logical_operator(
-        cls, 
-        operator: str, 
-        value: Any, 
-        context: RenderContext
-    ) -> Optional[str]:
-        """
-        解析逻辑操作符。
-        
-        Args:
-            operator: 操作符
-            value: 逻辑值
-            context: 渲染上下文
-            
-        Returns:
-            SQL逻辑表达式
-        """
-        if operator == '$and':
-            if not isinstance(value, list):
-                return None
-            parts = []
-            for item in value:
-                # 递归解析每个条件
-                part = cls._parse_condition_item(item, context)
-                if part:
-                    parts.append(part)
-            return '(' + ' AND '.join(parts) + ')' if parts else None
-        
-        elif operator == '$or':
-            if not isinstance(value, list):
-                return None
-            parts = []
-            for item in value:
-                part = cls._parse_condition_item(item, context)
-                if part:
-                    parts.append(part)
-            return '(' + ' OR '.join(parts) + ')' if parts else None
-        
-        elif operator == '$not':
-            # 处理 $not 操作符
-            if isinstance(value, dict):
-                for op, val in value.items():
-                    parsed = cls._parse_condition_item({op: val}, context)
-                    if parsed:
-                        return f'(NOT {parsed})'
-        
-        return None
-
-    @classmethod
-    def _parse_condition_item(cls, condition: Any, context: RenderContext) -> Optional[str]:
-        """
-        解析条件项。
-        
-        Args:
-            condition: 条件
-            context: 渲染上下文
-            
-        Returns:
-            SQL条件表达式
-        """
-        if isinstance(condition, dict):
-            for key, value in condition.items():
-                if key in cls.COMPARISON_OPERATORS:
-                    # 比较操作符
-                    if isinstance(value, dict):
-                        # 字段比较：{"$field": value}
-                        for field, val in value.items():
-                            if field.startswith('$'):
-                                field_expr = cls._parse_field_reference(field, context)
-                                return f"({field_expr} {cls._get_sql_op(key)} {cls._value_to_sql(val)})"
-                    else:
-                        # 简单比较
-                        return cls._value_to_sql(value)
-                elif key in cls.LOGICAL_OPERATORS:
-                    return cls._parse_logical_operator(key, value, context)
-        
-        return None
-
-    @classmethod
-    def _get_sql_op(cls, mongo_op: str) -> str:
-        """
-        获取SQL操作符。
-        
-        Args:
-            mongo_op: MongoDB操作符
-            
-        Returns:
-            SQL操作符
-        """
-        op_map = {
-            '$eq': '=',
-            '$ne': '!=',
-            '$gt': '>',
-            '$gte': '>=',
-            '$lt': '<',
-            '$lte': '<=',
-        }
-        return op_map.get(mongo_op, '=')

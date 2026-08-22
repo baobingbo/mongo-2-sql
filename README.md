@@ -1,407 +1,462 @@
 # Mongo to SQL
 
-Mongo to SQL 是一个将 MongoDB 聚合管道转换为 SQL 查询语句的工具。
-
-## 项目仓库
+将 MongoDB 聚合管道（aggregation pipeline）转换为 SQL 查询语句的 Python 工具，支持 **SQLite / MySQL / PostgreSQL** 三种方言。
 
 - **GitHub**: [baobingbo/mongo-2-sql](https://github.com/baobingbo/mongo-2-sql)
-
-## 版本更新 v0.1.5
-
-### 新增功能
-
-#### 1. $addFields 阶段表达式与字面量语义
-- `$addFields` 使用独立的 `AddFieldsExpressionParser`，不再复用 `$project` 的解析逻辑，避免跨阶段耦合
-- `$addFields` 支持三类值：
-  - **字面量值**: 如 `{"score": 1}`, `{ "flag": true }`, `{ "text": "hello" }`，会直接转换为 `1 AS score`、`TRUE AS flag`、`'hello' AS text`
-  - **字段引用**: 如 `{ "cat": "$category" }`，会转换为 `t.category AS cat`
-  - **表达式**: 如 `{ "total": { "$add": [1, "$price"] } }` 或 `{ "isBig": { "$gt": ["$amount", 100] } }`
-- **仅 `$project` 阶段中**，`{"field": 1}` / `{"field": 0}` 仍然表示“包含/排除字段”；其他阶段（包括 `$addFields`）中，`1` 始终被视为字面量数值 1
+- **版本**: v0.1.7（Python >= 3.10，当前在 3.13 验证）
 
 ## 功能特性
 
-- **阶段基础方法支持**: 支持 `$match`, `$project`, `$group`, `$sort`, `$limit`, `$lookup`, `$unwind` 等常用阶段
-- **丰富的操作符**: 支持比较操作符、逻辑操作符、聚合函数、条件表达式、字符串函数等
-- **可扩展架构**: 模块化的设计，易于添加新的阶段处理器和自定义函数
-- **多方言支持**: 主要支持 SQLite，可扩展支持 PostgreSQL、MySQL 等 SQL 方言
-- **类型安全**: 完整的类型注解支持，提供良好的 IDE 提示
-- **格式化输出**: 自动生成格式化的 SQL，提高可读性
-- **错误处理**: 完善的错误检查和友好的错误提示
-- **性能优化**: 针对不同 SQL 方言的特定优化
+- **12 个聚合阶段**: `$match` `$project` `$group` `$sort` `$limit` `$skip` `$lookup` `$unwind` `$addFields`/`$set` `$count` `$sortByCount`
+- **三方言支持**: 通过 `SQLDialect` 抽象层统一处理字符串拼接、TRIM、子串、日期、类型判断、标识符引用、LIMIT/OFFSET 等差异
+- **复杂管道自动 CTE**: `$project`/`$group`/`$addFields`/`$unwind`/`$count` 以 CTE 串联；`$sort`/`$limit`/`$skip` 的位置语义会正确固化到 CTE 内层（含分组前派生表下推）
+- **安全转义**: 字符串字面量、`$regex` → LIKE、表名/字段名（保留字智能引用）均按方言规则转义
+- **显式错误**: 不支持的语法（`$text`、`$where`、`$first` 等）一律抛错，不静默丢字段
+- **CLI**: `mongo2sql` 命令行工具（文件 / 参数 / stdin 三种输入）
 
 ## 安装
 
+### 方式一：PyPI 安装
+
 ```bash
+# 生产环境：仅安装运行时依赖（sqlparse）
 pip install mongo-2-sql
+
+# 开发/测试环境：额外安装 pytest + ruff + build + twine
+pip install mongo-2-sql[dev]
 ```
+
+### 方式二：uv（源码开发，推荐）
+
+依赖已在 `pyproject.toml` 中区分：**生产依赖**（`dependencies`，仅 `sqlparse`）与
+**测试/构建工具**（`[dev]` extra，pytest / ruff / build / twine）。锁定文件为 `uv.lock`：
+
+```bash
+git clone https://github.com/baobingbo/mongo-2-sql.git
+cd mongo-2-sql
+
+uv sync             # 生产环境：只装 mongo-2-sql(editable) + sqlparse
+uv sync --extra dev # 测试/开发环境：额外安装 pytest、ruff、build、twine
+```
+
+两种环境可随时互相切换（`uv sync` 会自动增删到与锁定状态一致）：
+
+| 命令 | 安装内容 |
+|------|----------|
+| `uv sync` | 项目本体（editable）+ `sqlparse` |
+| `uv sync --extra dev` | 上述 + `pytest` `ruff` `build` `twine`（跑测试 / 打包装发布） |
+
+非 uv 的 pip 用户等价命令：`pip install -e .` / `pip install -e ".[dev]"`。
+
+## 快速开始
+
+```python
+from mongo_2_sql import convert_mongo_pipeline_to_sql
+
+pipeline = [
+    {"$match": {"status": "active", "age": {"$gte": 18}}},
+    {"$group": {"_id": "$category", "count": {"$sum": 1}}},
+    {"$sort": {"count": -1}},
+    {"$limit": 10},
+]
+
+sql, metadata = convert_mongo_pipeline_to_sql(pipeline, "users")
+print(sql)
+```
+
+输出（`$group` 等重塑结果集的阶段自动包裹为 CTE）：
+
+```sql
+WITH cte_1 AS
+  (SELECT t.category AS _id,
+          COUNT(*) AS count
+   FROM users AS t
+   WHERE 1=1
+     AND (t.status = 'active')
+     AND (t.age >= 18)
+   GROUP BY t.category)
+SELECT *
+FROM cte_1 AS t
+ORDER BY t.count DESC
+LIMIT 10
+```
+
+`metadata` 同时给出结构信息（见 `元数据说明`），可用于检查与调试。
+
+## 指定 SQL 方言
+
+`dialect` 参数接受以下名称（大小写不敏感）：
+
+| 方言 | 可用名称 |
+|------|----------|
+| SQLite（默认） | `sqlite` |
+| MySQL / MariaDB | `mysql`、`mariadb` |
+| PostgreSQL | `postgresql`、`postgres`、`pg` |
+
+同一条管道在三种方言下的真实输出对比（注意 `CONCAT` vs ```、`TRIM` 写法、`$type` 判定、`$year` 实现、标识符引用差异）：
+
+```python
+pipeline = [
+    {"$match": {"name": {"$type": "string"}}},
+    {"$project": {
+        "full": {"$concat": ["$first", " ", "$last"]},
+        "nick": {"$trim": {"input": "$name", "chars": "x"}},
+        "yr":   {"$year": "$birth"},
+    }},
+]
+
+for dialect in ("sqlite", "mysql", "postgresql"):
+    sql, meta = convert_mongo_pipeline_to_sql(pipeline, "users", dialect=dialect)
+    print(f"--- {dialect} ---")
+    print(sql)
+```
+
+```sql
+--- sqlite ---
+WITH cte_1 AS
+  (SELECT (t.first || ' ' || t.last) AS "full",
+          TRIM(t.name, 'x') AS nick,
+          CAST(STRFTIME('%Y', t.birth) AS INTEGER) AS yr
+   FROM users AS t
+   WHERE 1=1
+     AND (TYPEOF(t.name) = 'text'))
+SELECT *
+FROM cte_1 AS t
+
+--- mysql ---
+WITH cte_1 AS
+  (SELECT CONCAT(t.first, ' ', t.last) AS `full`,
+          TRIM(BOTH 'x'
+               FROM t.name) AS nick,
+          EXTRACT(YEAR
+                  FROM t.birth) AS yr
+   FROM users AS t
+   WHERE 1=1
+     AND (t.name IS NOT NULL
+          AND t.name NOT REGEXP '^-?[0-9.]+$'))
+SELECT *
+FROM cte_1 AS t
+
+--- postgresql ---
+WITH cte_1 AS
+  (SELECT (t.first || ' ' || t.last) AS "full",
+          TRIM(BOTH 'x'
+               FROM t.name) AS nick,
+          CAST(EXTRACT(YEAR
+                       FROM t.birth) AS INTEGER) AS yr
+   FROM users AS t
+   WHERE 1=1
+     AND (pg_typeof(t.name) IN ('text'::regtype,
+                                'character varying'::regtype,
+                                'character'::regtype,
+                                'name'::regtype)))
+SELECT *
+FROM cte_1 AS t
+```
+
+**方言覆盖现状：**
+
+| 方言 | 关系型核心算子 | JSON / 数组算子 |
+|------|----------------|-----------------|
+| SQLite | `✅` 完整 | `✅` 完整（JSON1：`$unwind`/`$size`/`$slice`/`$isArray`/`$concatArrays` 等） |
+| MySQL | `✅` 完整 | `🟡` `$all`（JSON_CONTAINS）、`$stdDevPop/Samp`（STDDEV_POP/SAMP）、`$push/$addToSet`（JSON_ARRAYAGG）为原生实现；`$unwind`/`$size`/`$slice` 等回退 SQLite 风格语法 + 警告 |
+| PostgreSQL | `✅` 完整 | `🟡` `$all`（jsonb `@>`）、`$stdDevPop/Samp`（STDDEV）、`$push/$addToSet`（jsonb_agg）为原生实现；其余同上回退 + 警告 |
+
+> 回退不会中断转换：产生明确警告（`metadata['warnings']` / CLI stderr），生成的 SQL 为 SQLite 风格，需目标库实际具备 JSON1 类函数才可执行。
+
+## 命令行用法
+
+`mongo2sql` 安装后由 `pip install mongo-2-sql` 自动注册（等价于 `python -m mongo_2_sql.main`）：
+
+```bash
+# 从 JSON 文件转换
+mongo2sql -f pipeline.json -c users
+
+# 从命令行参数转换（pipeline 为 JSON 字符串）
+mongo2sql -p '[{"$match": {"status": "active"}}]' -c users
+
+# 从标准输入转换
+echo '[{"$match": {"status": "active"}}]' | mongo2sql -c users
+
+# 指定方言（sqlite / mysql / mariadb / postgresql / postgres / pg）
+mongo2sql -f pipeline.json -c users -d mysql
+
+# 输出到文件（SQL 写 -o，状态与警告走 stderr）
+mongo2sql -f pipeline.json -c users -o out.sql
+
+# 附带元数据注释输出
+mongo2sql -f pipeline.json -c users --metadata
+
+# 跳过管道格式校验
+mongo2sql -f pipeline.json -c users --no-validate
+
+# 严格模式：转换产生警告时退出码为 1（便于 CI 拦截回退语法）
+mongo2sql -f pipeline.json -c users -d mysql --strict
+
+# 列出支持的阶段
+mongo2sql --list-stages
+```
+
+`pipeline.json` 内容就是一个 MongoDB 聚合管道数组：
+
+```json
+[
+    {"$match": {"status": "active", "age": {"$gte": 18}}},
+    {"$group": {"_id": "$category", "totalAmount": {"$sum": "$amount"}, "count": {"$sum": 1}}},
+    {"$project": {"_id": 1, "totalAmount": 1, "count": 1}},
+    {"$sort": {"totalAmount": -1}},
+    {"$limit": 5}
+]
+```
+
+`-c` 为必填（源集合 / 表名）。错误与警告输出到 stderr，SQL 输出到 stdout（或 `-o` 指定文件）。
 
 ## API 文档
 
 ### 主要函数
 
-#### `convert_mongo_pipeline_to_sql(pipeline, collection_name, dialect='sqlite', validate=True)`
-
-将 MongoDB 聚合管道转换为 SQL 查询。
-
-**参数:**
-- `pipeline` (List[Dict[str, Any]]): MongoDB 聚合管道
-- `collection_name` (str): MongoDB 集合名称（对应 SQL 表名）
-- `dialect` (str): SQL 方言，默认为 'sqlite'
-- `validate` (bool): 是否验证管道格式，默认为 True
-
-**返回:**
-- `(str, Dict[str, Any])`: (SQL 查询字符串, 元数据字典)
-
-**异常:**
-- `ValueError`: 管道格式无效
-- `RuntimeError`: 转换过程中发生错误
-
-#### `MongoToSQLConverter(dialect='sqlite', stage_loader=None)`
-
-面向对象的转换器类。
-
-**方法:**
-- `convert(pipeline, collection_name, validate=True)`: 转换聚合管道
-- `convert_single_stage(stage, collection_name)`: 转换单个阶段
-- `get_supported_stages()`: 获取支持的阶段列表
-- `is_stage_supported(stage_name)`: 检查阶段是否受支持
-
-### 便捷函数
-
-- `mongo_match_to_sql(match_spec, table_name='t')`: 转换 $match 阶段
-- `mongo_project_to_sql(project_spec, table_name='t')`: 转换 $project 阶段
-- `mongo_group_to_sql(group_spec, table_name='t')`: 转换 $group 阶段
-
-## 快速开始
-
-### 基本用法
-
 ```python
-from mongo_2_sql import convert_mongo_pipeline_to_sql
-
-# 定义 MongoDB 聚合管道
-pipeline = [
-    { "$match": { "status": "active", "age": { "$gte": 18 } } },
-    { "$group": { "_id": "$category", "count": { "$sum": 1 } } },
-    { "$sort": { "count": -1 } },
-    { "$limit": 10 }
-]
-
-# 转换为 SQL
-sql, metadata = convert_mongo_pipeline_to_sql(pipeline, "users")
-print(sql)
+convert_mongo_pipeline_to_sql(
+    pipeline,
+    collection_name,
+    dialect='sqlite',
+    validate=True,
+    stage_loader=None,
+) -> tuple[str, dict]
 ```
 
-输出：
-```sql
-SELECT 
-    t.category AS _id,
-    COUNT(*) AS count
-FROM users AS t
-WHERE 1=1
- AND (t.status = 'active')
- AND (t.age >= 18)
-GROUP BY t.category
-ORDER BY count DESC
-LIMIT 10
-```
+| 参数 | 说明 |
+|------|------|
+| `pipeline` | 聚合管道（list[dict]），空列表生成 `SELECT * FROM <collection>` |
+| `collection_name` | 集合名 / 源表名（自动智能引用，含特殊字符也安全） |
+| `dialect` | `'sqlite'` / `'mysql'` / `'mariadb'` / `'postgresql'` / `'postgres'` / `'pg'` |
+| `validate` | 是否先做管道结构校验（默认 True） |
+| `stage_loader` | 可选的 `StageLoader` 实例（用于注入自定义阶段，见 `扩展`） |
 
-### CTE 处理（复杂聚合管道）
+返回 `(sql, metadata)`。异常：`ValueError`（管道结构无效 / 未知方言）、`RuntimeError`（阶段处理失败，错误信息含具体原因）。
 
-当管道包含多次 $project、$group 或 $addFields 阶段时，系统会自动使用 CTE 方式处理：
+### 元数据说明
 
-```python
-from mongo_2_sql import convert_mongo_pipeline_to_sql
+`metadata` 字典的键：
 
-# 复杂管道：多次投影和分组
-pipeline = [
-    { "$match": { "status": "active", "age": { "$gte": 18 } } },
-    { "$project": { "name": 1, "category": 1, "amount": 1 } },
-    { "$group": { "_id": "$category", "totalAmount": { "$sum": "$amount" }, "count": { "$sum": 1 } } },
-    { "$project": { "_id": 1, "totalAmount": 1, "count": 1 } },
-    { "$match": { "totalAmount": { "$gte": 18 } } },
-    { "$sort": { "totalAmount": -1 } },
-    { "$limit": 5 }
-]
-
-sql, metadata = convert_mongo_pipeline_to_sql(pipeline, "transactions")
-print(sql)
-```
-
-输出（自动使用 CTE 格式化）：
-```sql
-WITH cte_1 AS
-  (SELECT t.category AS _id,
-          SUM(t.amount) AS totalAmount,
-          COUNT(*) AS COUNT
-   FROM transactions AS t
-   WHERE 1=1
-     AND (t.status = 'active')
-     AND (t.age >= 18)
-   GROUP BY t.category),
-     cte_2 AS
-  (SELECT t._id AS _id,
-          t.totalAmount AS totalAmount,
-          t.count AS COUNT
-   FROM cte_1 AS t)
-SELECT *
-FROM cte_2 AS t
-WHERE 1=1
-  AND (t.totalAmount >= 18)
-ORDER BY t.totalAmount DESC
-LIMIT 5
-```
+| 键 | 说明 |
+|----|------|
+| `dialect` / `collection` | 回显输入 |
+| `stages_processed` | 实际执行的阶段数 |
+| `has_aggregation` | 是否包含 `$group` |
+| `warnings` | 列表；方言回退等提示（空列表 = 纯原生转换） |
+| `select_columns` / `where_conditions` / `group_by_columns` / `order_by_columns` | 外层查询的各子句成分 |
+| `limit` / `offset` | 外层 `LIMIT`/`OFFSET`（上游位置语义固化进 CTE 后此处为 None） |
 
 ### 面向对象用法
 
 ```python
 from mongo_2_sql import MongoToSQLConverter
 
-converter = MongoToSQLConverter(dialect='sqlite')  # 当前主要支持 SQLite
+converter = MongoToSQLConverter(dialect='sqlite')  # 可选 stage_loader 参数
 
-pipeline = [
-    { "$match": { "created_at": { "$gte": "2023-01-01" } } },
-    { "$project": { 
-        "name": 1, 
-        "email": 1,
-        "full_name": { "$concat": ["$first_name", " ", "$last_name"] }
-    }},
-    { "$sort": { "created_at": -1 } }
-]
-
-sql, metadata = converter.convert(pipeline, "users")
-print(f"Generated SQL:\n{sql}")
-print(f"\nMetadata: {metadata}")
+sql, metadata = converter.convert(pipeline, "users")      # 转换整个管道
+sql1 = converter.convert_single_stage({"$match": {"age": {"$gt": 18}}}, "users")  # 单阶段
+print(converter.get_supported_stages())                   # 支持的阶段列表
+print(converter.is_stage_supported('$match'))             # True
 ```
 
-### 处理元数据
+### 便捷函数（单阶段片段）
+
+三个函数均支持 `dialect` 参数（默认 `'sqlite'`，影响转义 / ESCAPE / 保留字引用）：
 
 ```python
-sql, metadata = convert_mongo_pipeline_to_sql(pipeline, "products")
+from mongo_2_sql import mongo_match_to_sql, mongo_project_to_sql, mongo_group_to_sql
 
-print(f"SQL 方言: {metadata['dialect']}")
-print(f"处理的阶段数: {metadata['stages_processed']}")
-print(f"是否包含聚合: {metadata['has_aggregation']}")
-print(f"SELECT 列: {metadata['select_columns']}")
-print(f"WHERE 条件: {metadata['where_conditions']}")
-print(f"警告信息: {metadata['warnings']}")
+# WHERE 片段（不含 WHERE 关键字）
+mongo_match_to_sql({"status": "active", "age": {"$gte": 18}}, table_name='t')
+
+# SELECT 列列表
+mongo_project_to_sql({"name": 1, "full": {"$concat": ["$first", " ", "$last"]}})
+
+# (GROUP BY 列, SELECT 列) 元组
+mongo_group_to_sql({"_id": "$category", "count": {"$sum": 1}})
 ```
 
-### 命令行用法
+### 方言工厂
 
-```bash
-# 从文件转换
-mongo2sql -f pipeline.json -c users
+```python
+from mongo_2_sql import get_dialect, SQLiteDialect, MySQLDialect, PostgreSQLDialect
 
-# 从命令行参数转换
-mongo2sql -p '[{"$match": {"status": "active"}}]' -c users
-
-# 从标准输入转换
-echo '[{"$match": {"status": "active"}}]' | mongo2sql -c users
-
-# 列出支持的阶段
-mongo2sql --list-stages
+dialect = get_dialect('mysql')          # 未知名称抛 ValueError
+dialect.quote_string("a'b")             # 直接获取方言级 SQL 片段
 ```
 
 ## 支持的阶段
 
-| MongoDB 阶段 | SQL 对应 | 描述 |
-|-------------|---------|------|
-| `$match` | `WHERE` | 过滤文档 |
-| `$project` | `SELECT` | 选择/重塑字段 |
-| `$group` | `GROUP BY` | 分组聚合 |
-| `$sort` | `ORDER BY` | 排序结果 |
-| `$limit` | `LIMIT` | 限制结果数量 |
-| `$skip` | `OFFSET` | 跳过结果 |
-| `$lookup` | `JOIN` | 关联查询 |
-| `$unwind` | `UNNEST` | 展开数组 |
+| 阶段 | SQL 对应 | 说明 |
+|------|---------|------|
+| `$match` | `WHERE` | 全算子支持（见下） |
+| `$project` | `SELECT` / CTE | 包含模式 + 表达式（`\_id: 0` 可排除 _id）；全 0 排除模式需要 schema，**显式报错** |
+| `$addFields` / `$set` | CTE（新列在前，同名字段覆盖旧值） | 字面量 / 字段引用 / 表达式三类值 |
+| `$group` | CTE（`GROUP BY`） | `_id` 支持 `$field` / 常量 / `null` / 复合 dict / 表达式 |
+| `$sortByCount` | `GROUP BY` + `ORDER BY` | 字符串或 dict 形式 |
+| `$sort` | `ORDER BY` | `1`/`-1` 或 `'asc'`/`'desc'`；`0` 与 `$meta` 报错 |
+| `$limit` / `$skip` | `LIMIT` / `OFFSET` | 多次 `$limit` 取最小值，多次 `$skip` 累加 |
+| `$count` | `COUNT(*) AS name` | 上游过滤 / 截断先固化进 CTE 内层 |
+| `$lookup` | `LEFT JOIN`（简单式）/ CTE 子查询（管道式） | 简单式为 1:1 语义，见 `限制` |
+| `$unwind` | CTE + `CROSS JOIN JSON_EACH` | 支持 `preserveNullAndEmptyArrays`（LEFT JOIN）、`includeArrayIndex`；仅 JSON 字符串数组 |
 
 ## 支持的操作符
 
-### 比较操作符
+### `$match`
 
-- `$eq` - 等于 (=)
-- `$ne` - 不等于 (!=)
-- `$gt` - 大于 (>)
-- `$gte` - 大于等于 (>=)
-- `$lt` - 小于 (<)
-- `$lte` - 小于等于 (<=)
-- `$in` - 在数组中 (IN)
-- `$nin` - 不在数组中 (NOT IN)
+- **比较**: `=`、`$ne`、`$gt`、`$gte`、`$lt`、`$lte`、`$in`、`$nin`（`$in: []` → 永假；null 字面量 → `IS NULL` / `IS NOT NULL`）
+- **逻辑**: `$and`、`$or`、`$nor`、`$not`（空数组语义与 MongoDB 一致：`$and: []` → `1=1`，`$or: []` → `1=0`）
+- **元素**: `$exists`、`$type`、`$regex`（+`$options: 'i'`）、`$size`（仅整数）、`$all`（元素级匹配，非子串）
+- `$regex` 转为 `LIKE ... ESCAPE`：支持字面字符、`.`（→`_`）、首尾 `^`/`$` 锚点；`* + ( ) [ ] { } |` 等特性**显式报错**
+- 不支持（显式报错）：`$text`、`$where`、`$expr`、`$elemMatch`、`$mod`、点号路径 / 子文档匹配
 
-### 逻辑操作符
+### 聚合函数（`$group` 累加器）
 
-- `$and` - 逻辑与 (AND)
-- `$or` - 逻辑或 (OR)
-- `$not` - 逻辑非 (NOT)
-- `$nor` - 逻辑或非 (NOR)
+- `$count`、`$sum`（`1` → `COUNT(*)`）、`$avg`、`$min`、`$max`
+- `$push` / `$addToSet` → 方言原生 JSON 数组聚合
+- `$stdDevPop` / `$stdDevSamp` → MySQL/PostgreSQL 原生；**SQLite 显式报错**
+- `$first` / `$last` → **显式报错**（关系库无确定等价语义）
 
-### 聚合函数
+### 表达式（`$project` / `$addFields`）
 
-- `$sum` - 求和
-- `$avg` - 平均值
-- `$min` - 最小值
-- `$max` - 最大值
-- `$count` - 计数
-- `$first` - 第一个值
-- `$last` - 最后一个值
+- **条件**: `$cond`（文档式 + 数组式）、`$ifNull`、`$switch`
+- **算术**: `$add` / `$subtract` / `$multiply` / `$divide`（方言除法）/ `$mod`（`%`）
+- **字符串**: `$concat`、`$toLower`/`$toUpper`、`$substr`/`$substrBytes`/`$substrCP`（0-based → 1-based 自动转换）、`$trim`/`$ltrim`/`$rtrim`（`chars`）、`$strLenCP`/`$strLenBytes`、`$toString`
+- **数组**: `$size`、`$arrayElemAt`、`$slice`（三种写法）、`$isArray`、`$concatArrays`
+- **日期**: `$year`/`$month`/`$dayOfMonth`/`$hour`/`$minute`/`$second`、`$dateToString`
+- **内联聚合**: 投影内的 `$sum`/`$avg`/`$min`/`$max`
 
-### 字符串函数
+## 语义与限制（重要）
 
-- `$concat` - 字符串连接
-- `$toLower` - 转小写
-- `$toUpper` - 转大写
-- `$substr` - 子字符串
-
-### 条件表达式
-
-- `$cond` - 条件判断 (CASE WHEN)
-- `$ifNull` - 空值处理 (COALESCE)
+1. **`$lookup` 简单式是 1:1 语义**：生成等值 `LEFT JOIN`，一个文档匹配多条对端记录时结果行数会相乘（MongoDB 是存入匹配数组）。多对多请使用**管道式 `$lookup`**（`let` + `$expr` 可推导关联条件），或先在对端管道内聚合。
+2. **位置语义严格对应 MongoDB**：`$sort`/`$limit`/`$skip` 作用在随后 CTE 阶段（`$group`/`$project`/`$unwind`/`$count`）**之前**的行；单独 `$skip` 按方言生成（SQLite `LIMIT -1 OFFSET n`、MySQL `LIMIT 18446744073709551615 OFFSET n`、PostgreSQL 裸 `OFFSET n`）。
+3. **`$unwind` 只支持 JSON 字符串数组列**（基表），展开后列与原列同名（SQLite 取首个出现 = 展开值）；仅 SQLite 为原生实现，MySQL/PG 回退 + 警告。
+4. **`$project` 排除模式（所有字段均为 0）不支持**——需要 schema 元数据才能表达"除某列外全选"，显式报错。`_id: 0`（包含模式下排除 _id 字段）是合法用法，支持。
+5. **不支持的语法显式报错**（不静默丢弃）：`$text`/`$where`/`$expr`/`$elemMatch`（`$match` 内）、`$first`/`$last`、`$sort: 0`、`$meta` 排序、未知操作符。
+6. **字段引用**：仅支持平铺列（`t.field`），点号嵌套路径（`a.b`）报错。
 
 ## 示例
 
-### 示例 1: 简单查询
+### 示例 1: 过滤
 
 ```python
-pipeline = [
-    { "$match": { "status": "active" } }
-]
+pipeline = [{"$match": {"status": "active"}}]
 ```
-
 ```sql
-SELECT 
-    *
-FROM users AS t 
-WHERE 1=1
- AND (t.status = 'active')
-```
-
-### 示例 2: 比较操作符
-
-```python
-pipeline = [
-    { "$match": { "age": { "$gte": 18, "$lt": 65 } } }
-]
-```
-
-```sql
-SELECT 
-    *
-FROM users AS t 
-WHERE 1=1
- AND ((t.age >= 18) AND (t.age < 65))
-```
-
-### 示例 3: 逻辑操作符
-
-```python
-pipeline = [
-    { 
-        "$match": { 
-            "$or": [
-                { "status": "active" },
-                { "status": "pending" }
-            ]
-        } 
-    }
-]
-```
-
-```sql
-SELECT 
-    *
-FROM users AS t 
-WHERE 1=1
- AND ((t.status = 'active') OR (t.status = 'pending'))
-```
-
-### 示例 4: 分组聚合
-
-```python
-pipeline = [
-    { 
-        "$group": { 
-            "_id": "$category",
-            "count": { "$sum": 1 },
-            "avgPrice": { "$avg": "$price" }
-        } 
-    }
-]
-```
-
-```sql
-SELECT 
-    t.category AS _id,
-    COUNT(*) AS count,
-    AVG(t.price) AS avgPrice
-FROM products AS t
-GROUP BY t.category
-```
-
-### 示例 5: 字段重命名
-
-```python
-pipeline = [
-    { 
-        "$project": { 
-            "product_name": "$name",
-            "total_value": { "$multiply": ["$price", "$quantity"] }
-        } 
-    }
-]
-```
-
-```sql
-SELECT 
-    t.name AS product_name,
-    (t.price * t.quantity) AS total_value
-FROM products AS t
-```
-
-### 示例 6: 字符串连接
-
-```python
-pipeline = [
-    { 
-        "$project": { 
-            "fullName": { "$concat": ["$firstName", " ", "$lastName"] }
-        } 
-    }
-]
-```
-
-```sql
-SELECT 
-    CONCAT(
-        t.firstName, 
-        ' ', 
-        t.lastName
-    ) AS fullName
+SELECT *
 FROM users AS t
+WHERE 1=1
+  AND (t.status = 'active')
 ```
 
-### 示例 7: JOIN 查询
+### 示例 2: 多条件组合
 
 ```python
-pipeline = [
-    {
-        "$lookup": {
-            "from": "orders",
-            "localField": "_id",
-            "foreignField": "customerId",
-            "as": "orders"
-        }
-    }
-]
+pipeline = [{"$match": {"age": {"$gte": 18, "$lt": 65}}}]
 ```
 
 ```sql
-SELECT 
-    *
-FROM customers AS t
-LEFT JOIN orders AS orders
-    ON t._id = orders.customerId
+SELECT *
+FROM users AS t
+WHERE 1=1
+  AND ((t.age >= 18)
+       AND (t.age < 65))
 ```
+
+### 示例 3: 分组聚合 + 排序 + 截断
+
+```python
+pipeline = [
+    {"$group": {"_id": "$category", "count": {"$sum": 1}, "avgPrice": {"$avg": "$price"}}},
+    {"$sort": {"count": -1}},
+    {"$limit": 10},
+]
+sql, _ = convert_mongo_pipeline_to_sql(pipeline, "products")
+```
+```sql
+WITH cte_1 AS
+  (SELECT t.category AS _id,
+          COUNT(*) AS count,
+          AVG(t.price) AS avgPrice
+   FROM products AS t
+   GROUP BY t.category)
+SELECT *
+FROM cte_1 AS t
+ORDER BY t.count DESC
+LIMIT 10
+```
+
+### 示例 4: 字段重命名 + 计算字段
+
+```python
+pipeline = [
+    {"$project": {
+        "product_name": "$name",
+        "total_value": {"$multiply": ["$price", "$quantity"]},
+    }}
+]
+```
+```sql
+WITH cte_1 AS
+  (SELECT t.name AS product_name,
+          (t.price * t.quantity) AS total_value
+   FROM products AS t)
+SELECT *
+FROM cte_1 AS t
+```
+
+### 示例 5: 字符串连接（方言差异见 `指定 SQL 方言`）
+
+```python
+pipeline = [{"$project": {"fullName": {"$concat": ["$firstName", " ", "$lastName"]}}}]
+sql, _ = convert_mongo_pipeline_to_sql(pipeline, "users")
+```
+
+```sql
+WITH cte_1 AS
+  (SELECT (t.firstName || ' ' || t.lastName) AS fullName
+   FROM users AS t)
+SELECT *
+FROM cte_1 AS t
+```
+
+### 示例 6: 关联查询（`$lookup`）
+
+```python
+pipeline = [
+    {"$lookup": {
+        "from": "orders",
+        "localField": "_id",
+        "foreignField": "customerId",
+        "as": "orders",
+    }}
+]
+```
+```sql
+SELECT *
+FROM customers AS t
+LEFT JOIN orders AS orders ON t._id = orders.customerId
+```
+
+### 示例 7: 条件表达式 + 分组（`$switch` / `$cond`）
+
+```python
+pipeline = [
+    {"$addFields": {"grade": {"$switch": {
+        "branches": [
+            {"case": {"$gte": ["$score", 90]}, "then": "A"},
+            {"case": {"$gte": ["$score", 60]}, "then": "B"},
+        ],
+        "default": "C",
+    }}}},
+    {"$group": {"_id": "$grade", "n": {"$sum": 1}}},
+    {"$sort": {"_id": 1}},
+]
+```
+
+生成 `CASE WHEN` 的 CTE 后按等级分组（完整输出参见 `tests/pipeline_suite.py` 中 `addfields_*` / `group_*` 用例的 golden 文件）。
 
 ## 高级特性
 
@@ -409,130 +464,89 @@ LEFT JOIN orders AS orders
 
 ```python
 from mongo_2_sql.core.stage_base import StageProcessor, RenderContext
+from mongo_2_sql.core.stage_loader import StageLoader
+from mongo_2_sql import convert_mongo_pipeline_to_sql
 
 class CustomStage(StageProcessor):
     def __init__(self):
         super().__init__('$custom')
-    
-    def process(self, stage_value, context: RenderContext):
-        # 自定义处理逻辑
-        pass
-    
-    def validate(self, stage_value):
-        # 验证逻辑
+
+    def process(self, stage_value, context: RenderContext) -> None:
+        # 自定义处理逻辑：向 context 写入 select_columns / where_conditions 等
+        ...
+
+    def validate(self, stage_value) -> bool:
         return True
 
-# 注册自定义阶段
-from mongo_2_sql.core.stage_loader import StageLoader
-stage_loader = StageLoader()
-stage_loader.register_stage(CustomStage())
+loader = StageLoader()
+loader.register_processor('$custom', CustomStage)
+
+sql, _ = convert_mongo_pipeline_to_sql(
+    [{"$custom": {"foo": 1}}], "users", stage_loader=loader
+)
 ```
 
-### SQL 格式化选项
+### 自定义方言
 
-```python
-from mongo_2_sql.utils import format_sql
-
-sql = "select * from users where id = 1"
-formatted_sql = format_sql(sql, uppercase_keywords=True)
-print(formatted_sql)
-```
+继承 `SQLDialect` 实现抽象方法（`quote_ident`/`quote_string`/`escape_char`/`limit_offset`/`concat`/`trim`/`substr`/`date_part` 等），再在 `mongo_2_sql/dialects/__init__.py` 的 `_DIALECT_REGISTRY` 注册名称即可——CLI 的 `-d` 选项自动跟随。
 
 ### 错误处理最佳实践
 
 ```python
-from mongo_2_sql import convert_mongo_pipeline_to_sql
-
 try:
     sql, metadata = convert_mongo_pipeline_to_sql(pipeline, "users")
     if metadata['warnings']:
-        print(f"警告: {metadata['warnings']}")
+        for w in metadata['warnings']:
+            print(f"警告: {w}")
     print(sql)
 except ValueError as e:
     print(f"管道格式错误: {e}")
 except RuntimeError as e:
-    print(f"转换错误: {e}")
+    print(f"转换错误: {e}")   # 信息含具体阶段与原因
 ```
 
-## 最佳实践
+## 测试
 
-### 1. 管道设计建议
+```bash
+# 全量测试（398 条 = 差异/硬化基线 72 + 三方言 pipeline 套件 326）
+python -m pytest tests -q
 
-- 尽量将 `$match` 阶段放在管道开头以提高性能
-- 合理使用 `$project` 来减少不必要的字段传输
-- 在 `$group` 之前使用 `$sort` 可以优化分组性能
+# 三方言 pipeline 套件使用统一 golden 文件（tests/golden/<方言>/<case>.sql），
+# 转换结果变化后重新生成：
+PIPGEN=1 python -m pytest tests/test_sqlite_pipelines.py tests/test_mysql_pipelines.py tests/test_postgres_pipelines.py -q
+（`PIPGEN=1` 为 Linux/macOS 前缀写法；Windows PowerShell 先执行 `$env:PIPGEN='1'`）
 
-### 2. 性能优化
-
-```python
-# 好的做法：过滤条件前置
-pipeline = [
-    { "$match": { "status": "active", "created_at": { "$gte": "2023-01-01" } } },
-    { "$project": { "name": 1, "email": 1, "amount": 1 } },
-    { "$group": { "_id": "$name", "total": { "$sum": "$amount" } } }
-]
-
-# 避免的做法：不必要的字段处理
-pipeline = [
-    { "$project": { "name": 1, "email": 1, "amount": 1, "unused_field": 1 } },
-    { "$match": { "status": "active" } },  # 过滤太晚
-    { "$group": { "_id": "$name", "total": { "$sum": "$amount" } } }
-]
+# 代码风格
+python -m ruff check .
 ```
 
-### 3. 调试技巧
-
-```python
-# 查看生成的元数据
-sql, metadata = convert_mongo_pipeline_to_sql(pipeline, "users")
-
-# 检查各个组件
-print("SELECT 列:", metadata['select_columns'])
-print("WHERE 条件:", metadata['where_conditions'])
-print("GROUP BY 列:", metadata['group_by_columns'])
-print("ORDER BY 列:", metadata['order_by_columns'])
-
-# 使用 SQL 构建器进行精细控制
-from mongo_2_sql.utils import SQLBuilder
-
-builder = SQLBuilder()
-sql = (builder
-    .select('name', 'email')
-    .from_table('users')
-    .where("status = 'active'")
-    .order_by('created_at', 'DESC')
-    .limit(100)
-    .build())
-```
+套件说明：`tests/pipeline_suite.py` 定义 64 个三方言逐字共用的 pipeline case（expected_rows 由 SQLite 参考引擎真实执行取得）；SQLite 脚本额外真实执行并严格断言行值，MySQL/PostgreSQL 脚本做 golden 对比与回退警告断言。
 
 ## 常见问题
 
 ### Q: 为什么生成的 SQL 中有 `1=1`？
 
-A: 这是为了方便动态添加 WHERE 条件。您可以安全地忽略它或在后续处理中移除。
-
-### Q: 如何处理复杂的嵌套查询？
-
-A: 使用 CTE（公用表表达式）或者将复杂查询分解为多个简单步骤。
+A: 占位条件，便于多条件动态拼接（`WHERE 1=1 AND ...`），可安全忽略。
 
 ### Q: 支持哪些 SQL 方言？
 
-A: 当前主要支持 SQLite 方言。PostgreSQL 和 MySQL 支持需要通过实现相应的渲染器来扩展。
+A: SQLite（完整）、MySQL/MariaDB、PostgreSQL（关系算子完整 + 部分 JSON 算子原生，其余回退 + 警告，见 `方言覆盖现状`）。新增方言只需继承 `SQLDialect` 并注册。
 
-### Q: 如何扩展支持新的 MongoDB 操作符？
+### Q: `$lookup` 多对多怎么办？
 
-A: 在对应的表达式解析器中添加新的操作符处理逻辑，然后注册到表达式注册表中。
+A: 简单式 `$lookup` 是 1:1 的 LEFT JOIN 语义；多对多请用管道式 `$lookup`（let + `$expr`），或在对端 pipeline 中先 `$group` + `$push` 聚合。
 
+### Q: 为什么某些语法直接报错而不是生成近似 SQL？
+
+A: 设计原则是"宁错勿假"——排除投影、`$first/$last`、`$text` 等在没有 schema 或确定等价语义时生成 SQL 会悄悄给错结果，因此显式抛出带原因的错误。
 
 ## 贡献
 
-欢迎贡献！请遵循以下步骤：
-
 1. Fork 项目
-2. 创建功能分支 (`git checkout -b feature/amazing-feature`)
-3. 提交更改 (`git commit -m 'Add amazing feature'`)
-4. 推送到分支 (`git push origin feature/amazing-feature`)
-5. 创建 Pull Request
+2. 创建功能分支（`git checkout -b feature/amazing-feature`）
+3. 提交更改（`git commit -m 'Add amazing feature'`）
+4. 推送并创建 Pull Request
+5. 确保 `pytest tests -q` 与 `ruff check .` 全绿
 
 ## 许可证
 
@@ -540,38 +554,28 @@ MIT License - 详见 [LICENSE](LICENSE) 文件
 
 ## 变更日志
 
+### v0.1.7
+
+- **安全与正确性大重构**：字符串 / 正则 / 表名字段名全面按方言转义（`$regex` → `LIKE ... ESCAPE`）；标识符保留字智能引用；`$sort/$limit/$skip` 位置语义固化进 CTE 内层（含分组前派生表下推）
+- **显式错误**：未知算子、`$first/$last`、排除投影、`$text/$where/$expr/$elemMatch`、`$sort: 0` 等一律报错，不再静默丢弃
+- **多方言补齐**：MySQL/PostgreSQL 原生实现 `$all`、`$stdDevPop/Samp`、`$push/$addToSet`；`limit_offset` 三方言各自正确（含单独 `$skip`）
+- **新阶段**: `$count`、`$sortByCount`、`$set`（`$addFields` 别名）；`$unwind` 重写为 CTE + `JSON_EACH`（`preserveNullAndEmptyArrays`/`includeArrayIndex`）
+- **新操作符**: `$switch`、`$trim`/`$ltrim`/`$rtrim`、`$strLenCP/$strLenBytes`、`$substrBytes/$substrCP`、`$slice`、`$isArray`、`$concatArrays`、`$exists`
+- **CLI**: `--strict`、`-o`、警告走 stderr、方言选项来自注册表
+- **测试**: 398 条（三方言共享 64-case golden 套件 + 硬化回归）
+
 ### v0.1.5 (2025-02-23)
 
-**新增功能:**
-- addFields阶段独立解析器（AddFieldsExpressionParser），与 project 解耦
+- addFields 阶段独立解析器（AddFieldsExpressionParser），与 project 解耦
 - 支持字面量值、字段引用、表达式三类语义
-- 统一数值 1 为字面量（仅 $project 阶段保留包含/排除语义）
+- 统一数值 1 为字面量（仅 `$project` 阶段保留包含/排除语义）
 
 ### v0.1.4 (2025-02-13)
 
-**新增功能:**
-- CTE 统一处理框架，支持 $addFields、$project、$group 阶段切片
-- ExpressionResolver 统一表达式解析器，避免 stage 间耦合
-- BaseExpressionParser 基础解析器类，减少代码重复
-- SQL 格式化输出（使用 sqlparse）
-- Project 阶段字段重命名支持
-- Stage 解耦架构设计
-
-**问题修复:**
-- 修复 `_id` 字段双引号问题
-- 修复聚合后字段引用错误
-- 修复模块导入路径问题
-
-### v0.1.3 (2025-02-07)
-
-**改进:**
-- 完善文档和示例
+- CTE 统一处理框架，支持 `$addFields`、`$project`、`$group` 阶段切片
+- ExpressionResolver 统一表达式解析器；BaseExpressionParser 基础解析器
+- SQL 格式化输出（sqlparse）；`$project` 字段重命名
 
 ## 致谢
 
 感谢所有贡献者和用户的支持！
-
-### 特别感谢
-
-- 所有提交 Issue 和 Pull Request 的开发者
-- 提供测试用例和反馈的用户

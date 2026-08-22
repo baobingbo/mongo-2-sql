@@ -21,39 +21,48 @@ Features:
     - 支持多种 SQL 方言
 
 Author: Mongo to SQL Team
-Version: 0.1.0
+Version: 0.1.7
 """
 
-__version__ = '0.1.0'
+try:
+    from importlib.metadata import version as _pkg_version
+    __version__ = _pkg_version('mongo-2-sql')
+except Exception:  # noqa: BLE001 - 兜底（未安装为包时）
+    __version__ = '0.0.0+unknown'
 __author__ = 'Mongo to SQL Team'
 
 from .converter import (
-    convert_mongo_pipeline_to_sql,
     MongoToSQLConverter,
+    convert_mongo_pipeline_to_sql,
+    mongo_group_to_sql,
     mongo_match_to_sql,
     mongo_project_to_sql,
-    mongo_group_to_sql,
 )
 from .core.pipeline_runtime import PipelineRuntime
 from .core.stage_base import RenderContext
 from .core.stage_loader import StageLoader
+from .dialects import (
+    MySQLDialect,
+    PostgreSQLDialect,
+    SQLDialect,
+    SQLiteDialect,
+    get_dialect,
+)
 
 __all__ = [
-    # 主要转换函数
-    'convert_mongo_pipeline_to_sql',
     'MongoToSQLConverter',
-    
-    # 便捷函数
+    'MySQLDialect',
+    'PipelineRuntime',
+    'PostgreSQLDialect',
+    'RenderContext',
+    'SQLDialect',
+    'SQLiteDialect',
+    'StageLoader',
+    '__author__',
+    '__version__',
+    'convert_mongo_pipeline_to_sql',
+    'get_dialect',
+    'mongo_group_to_sql',
     'mongo_match_to_sql',
     'mongo_project_to_sql',
-    'mongo_group_to_sql',
-    
-    # 核心类
-    'PipelineRuntime',
-    'RenderContext',
-    'StageLoader',
-    
-    # 元信息
-    '__version__',
-    '__author__',
 ]

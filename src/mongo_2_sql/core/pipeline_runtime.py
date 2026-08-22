@@ -4,8 +4,9 @@ Pipeline Runtime Module
 管道运行时执行器，负责按顺序执行各个聚合阶段。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any
 
+from ..dialects import get_dialect
 from .stage_base import RenderContext
 from .stage_loader import StageLoader
 
@@ -18,25 +19,38 @@ class PipelineRuntime:
     并将结果转换为 SQL 查询。
     """
     
-    def __init__(self, collection_name: str, stage_loader: Optional[StageLoader] = None):
+    def __init__(
+        self,
+        collection_name: str,
+        stage_loader: StageLoader | None = None,
+        dialect: str = 'sqlite'
+    ):
         """
         初始化管道运行时。
         
         Args:
             collection_name: MongoDB 集合名称（对应 SQL 表名）
             stage_loader: 阶段加载器实例
+            dialect: SQL 方言名称（'sqlite' / 'mysql' / 'postgresql'）
         """
         self.collection_name = collection_name
         self.stage_loader = stage_loader or StageLoader()
-        self.context = RenderContext(
-            collection_name=collection_name,
-            from_table=collection_name,
-            from_alias='t'
-        )
-        self.errors: List[str] = []
-        self.warnings: List[str] = []
+        self.dialect = get_dialect(dialect)
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.processed_stages = 0
+        self._reset_context()
     
-    def execute(self, pipeline: List[Dict[str, Any]]) -> RenderContext:
+    def _reset_context(self) -> None:
+        """（重）建渲染上下文。execute() 每次调用都会重置，保证实例可安全复用。"""
+        self.context = RenderContext(
+            collection_name=self.collection_name,
+            from_table=self.dialect.quote_ident_smart(self.collection_name),
+            from_alias='t',
+            dialect=self.dialect
+        )
+    
+    def execute(self, pipeline: list[dict[str, Any]]) -> RenderContext:
         """
         执行聚合管道。
         
@@ -48,6 +62,10 @@ class PipelineRuntime:
         """
         self.errors = []
         self.warnings = []
+        self.processed_stages = 0
+        
+        # 重置上下文：实例复用时不能残留上一轮的 WHERE/CTE/LIMIT 等状态
+        self._reset_context()
         
         # 加载所有阶段处理器
         self.stage_loader.load_all_stages()
@@ -83,17 +101,17 @@ class PipelineRuntime:
                 if not processor.validate(stage_value):
                     self.errors.append(f"Stage {index}: Invalid value for '{stage_name}'")
                     continue
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 校验异常需收集为错误串继续执行
                 self.errors.append(f"Stage {index}: Validation error for '{stage_name}': {e}")
                 continue
             
             # 处理阶段
             try:
                 processor.process(stage_value, self.context)
-            except Exception as e:
+                self.processed_stages += 1
+            except Exception as e:  # noqa: BLE001 - 阶段异常需收集为错误串并快速失败
                 self.errors.append(f"Stage {index}: Error processing '{stage_name}': {e}")
-                import traceback
-                traceback.print_exc()
+                break
         
         return self.context
     
@@ -124,7 +142,7 @@ class PipelineRuntime:
         """
         return len(self.warnings) > 0
     
-    def get_errors(self) -> List[str]:
+    def get_errors(self) -> list[str]:
         """
         获取错误列表。
         
@@ -133,14 +151,19 @@ class PipelineRuntime:
         """
         return self.errors.copy()
     
-    def get_warnings(self) -> List[str]:
+    def get_warnings(self) -> list[str]:
         """
         获取警告列表。
         
         Returns:
-            警告信息列表
+            警告信息列表（含渲染上下文中的方言相关警告）
         """
-        return self.warnings.copy()
+        merged = list(self.warnings)
+        # 合并渲染上下文里的方言相关警告（如某操作符在当前方言下回退）
+        ctx_warnings = getattr(self.context, "warnings", None)
+        if ctx_warnings:
+            merged.extend(ctx_warnings)
+        return merged
     
     def get_context(self) -> RenderContext:
         """

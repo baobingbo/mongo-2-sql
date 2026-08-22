@@ -5,7 +5,7 @@ CTE-enabled Stage Processor Base Module
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from ..core.stage_base import RenderContext, StageProcessor
 
@@ -60,14 +60,20 @@ class CTEStageProcessor(StageProcessor, ABC):
     def _clear_context_state(self, context: RenderContext) -> None:
         """
         清空上下文状态。
-        
+
         Args:
             context: 渲染上下文
         """
         context.where_conditions.clear()
         context.group_by_columns.clear()
         context.having_conditions.clear()
+        context.joins.clear()
         context.has_aggregation = False
+        # 位置语义必须随 CTE 固化：上游 $limit/$skip 已在 build_cte_sql 中写入 CTE 内层，
+        # 上游 $sort 对随后的聚合无意义，此处一并清除，防止泄漏到外层查询
+        context.order_by_columns.clear()
+        context.limit_value = None
+        context.offset_value = None
     
     @abstractmethod
     def should_use_cte(self, stage_value: Any, context: RenderContext) -> bool:
@@ -81,7 +87,6 @@ class CTEStageProcessor(StageProcessor, ABC):
         Returns:
             是否使用 CTE
         """
-        pass
     
     @abstractmethod
     def build_cte_sql(self, stage_value: Any, context: RenderContext, 
@@ -98,4 +103,3 @@ class CTEStageProcessor(StageProcessor, ABC):
         Returns:
             CTE SQL 内容
         """
-        pass

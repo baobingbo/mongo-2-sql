@@ -1,0 +1,1 @@
+SELECT * FROM users AS t ORDER BY t._id ASC LIMIT 2

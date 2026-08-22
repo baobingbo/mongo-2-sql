@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT JSON_EXTRACT(t.tags, '$[' || 0 || ']') AS elem0, (JSON_VALID(t.tags) AND JSON_TYPE(t.tags) = 'array') AS is_arr FROM users AS t WHERE 1=1 AND (t.tags IS NOT NULL)) SELECT * FROM cte_1 AS t

@@ -1,173 +1,138 @@
 """
 Stage Loader Module
 
-动态加载阶段处理器。
+内置阶段处理器映射（静态、直接引用类）。
+
+相比原先的 importlib 动态加载：
+- 不再有「加载失败仅 print 警告后静默成功」的双轨隐患；
+- 阶段缺失 / 导入错误会在首次调用时直接抛出，可在运行期静态发现；
+- 去掉冗余的字符串路径解析与备用 import 分支。
 """
 
-import importlib
-import os
-from typing import Dict, Optional, Type
 
 from .stage_base import StageProcessor
+
+
+def _builtin_stage_classes() -> dict[str, type[StageProcessor]]:
+    """
+    返回内置阶段名 -> 阶段处理器类的静态映射。
+
+    阶段类在此处才导入（延迟导入），避免在 ``core`` 包导入期
+    触发 ``stages`` 的急切加载，从而规避潜在的循环导入。
+    """
+    from ..stages.add_fields.stage import AddFieldsStage, SetStage
+    from ..stages.count.stage import CountStage
+    from ..stages.group.stage import GroupStage
+    from ..stages.limit.stage import LimitStage, SkipStage
+    from ..stages.lookup.stage import LookupStage
+    from ..stages.match.stage import MatchStage
+    from ..stages.project.stage import ProjectStage
+    from ..stages.sort.stage import SortStage
+    from ..stages.sort_by_count.stage import SortByCountStage
+    from ..stages.unwind.stage import UnwindStage
+
+    return {
+        '$match': MatchStage,
+        '$project': ProjectStage,
+        '$group': GroupStage,
+        '$sort': SortStage,
+        '$limit': LimitStage,
+        '$lookup': LookupStage,
+        '$unwind': UnwindStage,
+        '$skip': SkipStage,
+        '$addFields': AddFieldsStage,
+        '$set': SetStage,
+        '$count': CountStage,
+        '$sortByCount': SortByCountStage,
+    }
 
 
 class StageLoader:
     """
     阶段加载器。
-    
-    负责动态发现和加载所有可用的阶段处理器。
+
+    提供所有可用的阶段处理器。映射为静态（直接引用类），
+    不再依赖 importlib 运行时解析。
     """
-    
-    # 内置阶段处理器映射
-    BUILTIN_STAGES = {
-        '$match': 'stages.match.stage.MatchStage',
-        '$project': 'stages.project.stage.ProjectStage',
-        '$group': 'stages.group.stage.GroupStage',
-        '$sort': 'stages.sort.stage.SortStage',
-        '$limit': 'stages.limit.stage.LimitStage',
-        '$lookup': 'stages.lookup.stage.LookupStage',
-        '$unwind': 'stages.unwind.stage.UnwindStage',
-        '$skip': 'stages.limit.stage.SkipStage',
-        '$addFields': 'stages.add_fields.stage.AddFieldsStage',
-    }
-    
+
     def __init__(self, stages_package: str = 'mongo_2_sql.stages'):
         """
         初始化阶段加载器。
-        
+
         Args:
-            stages_package: 阶段处理器所在的包路径
+            stages_package: 阶段处理器所在的包路径（保留以兼容旧签名）
         """
         self.stages_package = stages_package
-        self._processors: Dict[str, StageProcessor] = {}
-        self._processor_classes: Dict[str, Type[StageProcessor]] = {}
-    
-    def load_all_stages(self) -> Dict[str, StageProcessor]:
+        self._processors: dict[str, StageProcessor] = {}
+        self._custom_classes: dict[str, type[StageProcessor]] = {}
+
+    def load_all_stages(self) -> dict[str, StageProcessor]:
         """
         加载所有可用的阶段处理器。
-        
+
         Returns:
             阶段名称到处理器实例的映射
         """
         if self._processors:
             return self._processors
-        
-        for stage_name, class_path in self.BUILTIN_STAGES.items():
-            try:
-                processor = self._load_processor_class(class_path)
-                if processor:
-                    self._processors[stage_name] = processor()
-                    self._processor_classes[stage_name] = class_path
-            except Exception as e:
-                # 记录错误但继续加载其他阶段
-                print(f"Warning: Failed to load stage {stage_name}: {e}")
-        
+
+        classes = {**_builtin_stage_classes(), **self._custom_classes}
+        for name, cls in classes.items():
+            self._processors[name] = cls()
+
         return self._processors
-    
-    def get_processor(self, stage_name: str) -> Optional[StageProcessor]:
+
+    def get_processor(self, stage_name: str) -> StageProcessor | None:
         """
         获取指定阶段的处理器。
-        
+
         Args:
             stage_name: 阶段名称（如 '$match'）
-            
+
         Returns:
             阶段处理器实例，如果不存在则返回 None
         """
-        # 如果已加载，直接返回
         if stage_name in self._processors:
             return self._processors[stage_name]
-        
-        # 尝试加载
-        if stage_name in self.BUILTIN_STAGES:
-            class_path = self.BUILTIN_STAGES[stage_name]
-            try:
-                processor = self._load_processor_class(class_path)
-                if processor:
-                    self._processors[stage_name] = processor()
-                    return self._processors[stage_name]
-            except Exception as e:
-                print(f"Error loading stage {stage_name}: {e}")
-        
+
+        classes = {**_builtin_stage_classes(), **self._custom_classes}
+        if stage_name in classes:
+            processor = classes[stage_name]()
+            self._processors[stage_name] = processor
+            return processor
+
         return None
-    
-    def register_processor(self, stage_name: str, processor_class: Type[StageProcessor]) -> None:
+
+    def register_processor(
+        self, stage_name: str, processor_class: type[StageProcessor]
+    ) -> None:
         """
         注册自定义阶段处理器。
-        
+
         Args:
             stage_name: 阶段名称
             processor_class: 处理器类
         """
-        self._processor_classes[stage_name] = processor_class
+        self._custom_classes[stage_name] = processor_class
         self._processors[stage_name] = processor_class()
-    
-    def _load_processor_class(self, class_path: str) -> Optional[Type[StageProcessor]]:
-        """
-        加载处理器类。
-        
-        Args:
-            class_path: 类的完整路径（如 'stages.match.stage.MatchStage'）
-            
-        Returns:
-            处理器类，如果加载失败则返回 None
-        """
-        try:
-            # 尝试相对导入
-            module_name, class_name = class_path.rsplit('.', 1)
-            
-            # 构建完整的模块路径
-            if module_name.startswith('stages.'):
-                full_module_name = f"mongo_2_sql.{module_name}"
-            else:
-                full_module_name = module_name
-            
-            # 导入模块
-            module = importlib.import_module(full_module_name)
-            
-            # 获取类
-            processor_class = getattr(module, class_name)
-            
-            # 验证是否是 StageProcessor 的子类
-            if issubclass(processor_class, StageProcessor):
-                return processor_class
-            else:
-                raise TypeError(f"{class_name} is not a subclass of StageProcessor")
-                
-        except ImportError as e:
-            # 尝试备用导入方式
-            try:
-                # 直接使用 stages 包路径
-                module_name, class_name = class_path.rsplit('.', 1)
-                module = importlib.import_module(module_name)
-                processor_class = getattr(module, class_name)
-                
-                if issubclass(processor_class, StageProcessor):
-                    return processor_class
-            except Exception:
-                pass
-            
-            raise ImportError(f"Failed to import {class_path}: {e}")
-        
-        return None
-    
+
     def list_available_stages(self) -> list:
         """
-        列出所有可用的阶段。
-        
+        列出所有可用的内置阶段。
+
         Returns:
-            可用阶段名称列表
+            内置阶段名称列表
         """
-        return list(self.BUILTIN_STAGES.keys())
-    
+        return list(_builtin_stage_classes().keys())
+
     def is_stage_supported(self, stage_name: str) -> bool:
         """
-        检查阶段是否受支持。
-        
+        检查内置阶段是否受支持。
+
         Args:
             stage_name: 阶段名称
-            
+
         Returns:
             是否受支持
         """
-        return stage_name in self.BUILTIN_STAGES
+        return stage_name in _builtin_stage_classes()

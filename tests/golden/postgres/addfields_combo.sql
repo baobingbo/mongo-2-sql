@@ -1,0 +1,1 @@
+WITH cte_1 AS (SELECT CASE WHEN (t.score >= 90) THEN 'A' WHEN (t.score >= 60) THEN 'B' ELSE 'C' END AS band, (t.score * 2) AS double_score, ('Hi ' || t.name) AS greeting, 'static' AS source, * FROM users AS t) SELECT * FROM cte_1 AS t

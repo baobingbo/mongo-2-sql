@@ -4,7 +4,7 @@ Match Stage Processor Module
 处理 MongoDB $match 阶段，对应 SQL 的 WHERE 子句。
 """
 
-from typing import Any, Dict
+from typing import Any
 
 from ...core.stage_base import RenderContext, StageProcessor
 from .expr import MatchExpressionParser
@@ -60,7 +60,7 @@ class MatchStage(StageProcessor):
             return True
         
         # 检查键是否有效
-        for key in stage_value.keys():
+        for key in stage_value:
             if not isinstance(key, str):
                 return False
         
